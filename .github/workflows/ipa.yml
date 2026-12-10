@@ -1,7 +1,5 @@
 name: IPA
 
-# 只出包：跳过单测、跳过 macOS，直接 archive + 打包未签名 IPA。
-# 编译失败时把 error: 行写进 run 的 Summary，方便直接看原因（不用展开那几万行日志）。
 on:
   push:
     branches:
@@ -41,8 +39,6 @@ jobs:
           echo '--- listed modes ---'
           git ls-files -s Scripts/ | head -n 20
 
-      # 唯一作用是删掉 CarPlay 覆盖文件；全新 checkout 里本来就不存在，
-      # 所以这一步失败不应该挡住出包，只把原因打到日志里。
       - name: Configure default iOS build
         continue-on-error: true
         run: |
@@ -79,31 +75,35 @@ jobs:
           set -o pipefail
           bash Scripts/build-ipa.sh "$CONFIG" 2>&1 | tee "$RUNNER_TEMP/build.log"
 
+      # 把编译错误变成 run 页顶部的 annotation：annotation 是服务端渲染的，
+      # 不用展开几万行日志也能一眼看到。
+      - name: Report errors as annotations
+        if: always()
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          if [ ! -f "$LOG" ]; then echo 'no build log'; exit 0; fi
+          echo '--- matched ---'
+          grep -E 'error:|fatal error|BUILD FAILED|The following build commands failed' "$LOG" | head -n 12 || true
+          grep -E 'error:|fatal error|BUILD FAILED|The following build commands failed' "$LOG" | head -n 12 | while IFS= read -r line; do
+            clean="$(printf '%s' "$line" | tr '\r' ' ' | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-700)"
+            echo "::error::${clean}"
+          done
+          exit 0
+
       - name: Summarize
         if: always()
         run: |
           ls -lh dist/ 2>/dev/null || true
           LOG="$RUNNER_TEMP/build.log"
           {
-            echo "### 未签名 IPA"
-            echo ""
+            echo '### 未签名 IPA'
+            echo ''
             echo "- 配置：`${{ inputs.configuration || 'Debug' }}`"
-            echo "- 版本：`${{ steps.meta.outputs.version }}`（build ${{ steps.meta.outputs.build_number }}）"
             echo "- commit：`${GITHUB_SHA::7}`"
             if [ "${{ steps.build.outcome }}" = "success" ]; then
-              echo "- 结果：成功，产物 \`dist/Coda-unsigned.ipa\`"
+              echo '- 结果：成功，产物 `dist/Coda-unsigned.ipa`'
             else
-              echo "- 结果：❌ 构建失败（xcodebuild / 脚本报错）"
-              echo ""
-              echo '#### 报错行'
-              echo '```'
-              grep -nE 'error:|fatal error|BUILD FAILED|The following build commands failed|Command .* failed' "$LOG" 2>/dev/null | head -n 60 || echo '(没匹配到 error: 行)'
-              echo '```'
-              echo ""
-              echo '#### 日志末尾 40 行'
-              echo '```'
-              tail -n 40 "$LOG" 2>/dev/null || true
-              echo '```'
+              echo '- 结果：构建失败'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
