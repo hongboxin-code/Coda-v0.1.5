@@ -1,3 +1,5 @@
+# 发布流水线：从 Shared.xcconfig 读版本号，构建 macOS 包与未签名 IPA 并更新 release。
+# 上一次运行因 GitHub 托管 runner 容量不足（job was not acquired）而失败，重试。
 name: Publish release
 
 on:
