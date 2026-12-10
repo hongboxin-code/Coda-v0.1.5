@@ -222,10 +222,7 @@ struct AggregateFeature: Identifiable {
     let action: AggregateFeatureAction
     /// Songs behind the card, when they are already loaded.
     var tracks: [Track] = []
-    /// NetEase prints its own mark into the artwork of the radars it generates;
-    /// the badge Coda draws would sit on top of it. Radars whose cover is a
-    /// plain playlist image keep the logo alone, matching the printed ones.
-    var showsMark: FeaturedCard.Mark = .full
+    var showsMark: Bool = true
 
     var playlistID: Int? {
         switch action {
@@ -328,8 +325,7 @@ final class AggregateHomeModel: ObservableObject {
                              artwork: .cover(radar.coverURL?.resizedImageURL(512)), headline: radar.title,
                              caption: String(localized: "专属雷达"),
                              detail: radar.subtitle ?? String(localized: "为你推荐的专属雷达"),
-                             action: .open(.radarPlaylist(radar.id)),
-                             showsMark: radar.printsPlatformMark ? .hidden : .iconOnly)
+                             action: .open(.radarPlaylist(radar.id)))
         }
         let known = Set(home.radars.map(\.id))
         covers += home.featuredPlaylists.filter { !known.contains($0.id) }.prefix(max(0, 4 - covers.count)).map { playlist in
@@ -365,13 +361,4 @@ final class AggregateHomeModel: ObservableObject {
         guard names.count > limit else { return names.joined(separator: "、") }
         return String(localized: "\(names.prefix(limit).joined(separator: "、"))以及其他")
     }
-}
-
-extension NeteaseAPI.RadarPlaylist {
-    /// NetEase draws its own mark into the artwork of the radar playlists it
-    /// generates (私人雷达, 时光雷达). Every other entry is an ordinary playlist
-    /// whose cover is a plain image, so Coda has to draw the mark there itself.
-    var printsPlatformMark: Bool { Self.generatedTitles.contains(title) }
-
-    private static let generatedTitles: Set<String> = ["私人雷达", "时光雷达"]
 }
