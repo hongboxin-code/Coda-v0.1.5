@@ -8,16 +8,6 @@ struct FeaturedCard: View {
         case cover(URL?)
     }
 
-    /// How the platform mark sits on the card.
-    enum Mark {
-        /// Logo and name, as on a platform's own playlist cover.
-        case full
-        /// Logo alone, matching the artwork NetEase prints for its radars.
-        case iconOnly
-        /// Nothing: the cover already carries the platform's mark.
-        case hidden
-    }
-
     static let width: CGFloat = 250
     static let height: CGFloat = 334
 
@@ -26,9 +16,7 @@ struct FeaturedCard: View {
     let headline: String
     let caption: String
     let detail: String
-    /// Some covers already carry the platform's own printed mark in their top
-    /// corner; the badge drawn over them would double it.
-    var showsMark: Mark = .full
+    var showsMark: Bool = true
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -65,7 +53,7 @@ struct FeaturedCard: View {
             .padding(.horizontal, Theme.Spacing.component)
             .padding(.bottom, Theme.Spacing.component)
         }
-        .overlay(alignment: .topLeading) { mark }
+        .overlay(alignment: .topLeading) { if showsMark { mark } }
         .foregroundStyle(.white)
         .frame(width: Self.width, height: Self.height)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
@@ -88,25 +76,14 @@ struct FeaturedCard: View {
         .accessibilityLabel("\(provider.name)，\(headline)，\(detail)")
     }
 
-    @ViewBuilder
     private var mark: some View {
-        switch showsMark {
-        case .full:
-            HStack(spacing: 6) {
-                PlatformMark(provider: provider, size: 20)
-                Text(provider.shortName).font(.system(size: 14, weight: .bold, design: .rounded))
-            }
-            .shadow(color: .black.opacity(artwork.isMix ? 0.1 : 0.45), radius: 4)
-            .padding(.top, 17)
-            .padding(.leading, Theme.Spacing.component)
-        case .iconOnly:
+        HStack(spacing: 6) {
             PlatformMark(provider: provider, size: 20)
-                .shadow(color: .black.opacity(artwork.isMix ? 0.1 : 0.45), radius: 4)
-                .padding(.top, 17)
-                .padding(.leading, Theme.Spacing.component)
-        case .hidden:
-            EmptyView()
+            Text(provider.shortName).font(.system(size: 14, weight: .bold, design: .rounded))
         }
+        .shadow(color: .black.opacity(artwork.isMix ? 0.1 : 0.45), radius: 4)
+        .padding(.top, 17)
+        .padding(.leading, Theme.Spacing.component)
     }
 
     @MainActor @ViewBuilder
