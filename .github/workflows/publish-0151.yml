@@ -67,6 +67,7 @@ jobs:
       - name: Assemble release notes and AltStore source
         run: |
           set -euo pipefail
+          export BUILD_NUMBER="$(cat build-number.txt)"
           bash Scripts/release-notes.sh "$VERSION" > dist/body.md
           bash Scripts/altstore-source.sh "$VERSION" "dist/Coda-${VERSION}-unsigned.ipa" "dist/body.md" > dist/altstore.json
           ls -lh dist
