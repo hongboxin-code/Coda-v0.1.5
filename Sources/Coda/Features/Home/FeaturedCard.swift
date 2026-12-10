@@ -16,6 +16,9 @@ struct FeaturedCard: View {
     let headline: String
     let caption: String
     let detail: String
+    /// Radar covers already carry NetEase's own printed mark in their top
+    /// corner; the badge drawn over them would double it.
+    var showsMark: Bool = true
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -52,7 +55,7 @@ struct FeaturedCard: View {
             .padding(.horizontal, Theme.Spacing.component)
             .padding(.bottom, Theme.Spacing.component)
         }
-        .overlay(alignment: .topLeading) { mark }
+        .overlay(alignment: .topLeading) { if showsMark { mark } }
         .foregroundStyle(.white)
         .frame(width: Self.width, height: Self.height)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
