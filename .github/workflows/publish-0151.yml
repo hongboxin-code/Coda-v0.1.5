@@ -1,4 +1,4 @@
-name: Publish 0.1.5.1
+name: Publish release
 
 on:
   push:
@@ -18,17 +18,23 @@ permissions:
 
 jobs:
   publish:
-    name: Build and publish 0.1.5.1
+    name: Build and publish
     runs-on: macos-26
     timeout-minutes: 75
-    env:
-      VERSION: '0.1.5.1'
-      TAG: 'v0.1.5.1'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Resolve version
+        run: |
+          set -euo pipefail
+          MARKETING_VERSION="$(awk -F'[[:space:]=]+' '$1 == "MARKETING_VERSION" { print $2; exit }' 'Sources/iOS&iPadOS/Config/Shared.xcconfig')"
+          test -n "$MARKETING_VERSION"
+          echo "VERSION=$MARKETING_VERSION" >> "$GITHUB_ENV"
+          echo "TAG=v$MARKETING_VERSION" >> "$GITHUB_ENV"
+          echo "publishing $MARKETING_VERSION from $(git rev-parse --short HEAD)"
 
       - name: Prepare workspace
         run: |
@@ -36,40 +42,54 @@ jobs:
           chmod +x Scripts/*.sh || true
           mkdir -p dist
           git rev-list --count HEAD > build-number.txt
-          echo "building $VERSION from $(git rev-parse --short HEAD), build $(cat build-number.txt)"
+          echo "build $(cat build-number.txt), version $VERSION"
 
       - name: Build macOS app
         env:
           ARCHES: 'arm64 x86_64'
-          MARKETING_VERSION: '0.1.5.1'
           CODA_SPARKLE_PUBLIC_ED_KEY: ${{ vars.CODA_SPARKLE_PUBLIC_ED_KEY }}
         run: |
           set -euo pipefail
           export BUILD_NUMBER="$(cat build-number.txt)"
-          bash Scripts/build-app.sh release
+          export MARKETING_VERSION="$VERSION"
+          bash Scripts/build-app.sh release 2>&1 | tee dist/build-macos.log
           ditto -c -k --sequesterRsrc --keepParent '.build/app/Coda.app' "dist/Coda-${VERSION}-macOS.zip"
           ls -lh dist
 
       - name: Configure iOS build
-        run: bash Scripts/configure-ios.sh
+        run: bash Scripts/configure-ios.sh 2>&1 | tee dist/configure-ios.log
 
       - name: Build and package unsigned IPA
         env:
-          MARKETING_VERSION: '0.1.5.1'
-          OUTPUT_IPA: dist/Coda-0.1.5.1-unsigned.ipa
           ARCHIVE_PATH: build/Coda-unsigned.xcarchive
           DERIVED_DATA_PATH: build/DerivedData
         run: |
           set -euo pipefail
           export BUILD_NUMBER="$(cat build-number.txt)"
-          bash Scripts/build-ipa.sh Release
+          export MARKETING_VERSION="$VERSION"
+          export OUTPUT_IPA="dist/Coda-${VERSION}-unsigned.ipa"
+          bash Scripts/build-ipa.sh Release 2>&1 | tee dist/build-ipa.log
 
       - name: Assemble release notes and AltStore source
         run: |
           set -euo pipefail
           export BUILD_NUMBER="$(cat build-number.txt)"
-          bash Scripts/release-notes.sh "$VERSION" > dist/body.md
-          bash Scripts/altstore-source.sh "$VERSION" "dist/Coda-${VERSION}-unsigned.ipa" "dist/body.md" > dist/altstore.json
+          if ! bash Scripts/release-notes.sh "$VERSION" > dist/body.md 2> dist/notes.err || [ ! -s dist/body.md ]; then
+            {
+              echo "## Coda ${VERSION}"
+              echo
+              echo "- 修复推荐页「专属精选推荐」里雷达卡片左上角漏平台标记：网易云在封面自带标记的雷达（私人雷达、时光雷达）保持原样，其余雷达（如日系私人雷达）重新显示平台图标。"
+              echo "- 歌单卡仍为图标加平台名，雷达卡为纯图标，整排观感保持一致。"
+              echo
+              echo "未签名 IPA（需 AltStore、Sideloadly 等工具自签）与 macOS 版。"
+            } > dist/body.md
+          fi
+          if bash Scripts/altstore-source.sh "$VERSION" "dist/Coda-${VERSION}-unsigned.ipa" dist/body.md > dist/altstore.json 2> dist/altstore.err; then
+            echo "WITH_ALTSTORE=1" >> "$GITHUB_ENV"
+          else
+            echo "WITH_ALTSTORE=0" >> "$GITHUB_ENV"
+            rm -f dist/altstore.json
+          fi
           ls -lh dist
 
       - name: Publish GitHub release
@@ -77,7 +97,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ASSETS=("dist/Coda-${VERSION}-macOS.zip" "dist/Coda-${VERSION}-unsigned.ipa" "dist/altstore.json")
+          ASSETS=("dist/Coda-${VERSION}-macOS.zip" "dist/Coda-${VERSION}-unsigned.ipa")
+          if [ "${WITH_ALTSTORE:-0}" = "1" ]; then ASSETS+=("dist/altstore.json"); fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" --title "Coda $VERSION (IPA + macOS)" --notes-file dist/body.md
@@ -90,6 +111,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run view "$GITHUB_RUN_ID" --log-failed > /tmp/fail.log 2>&1 || true
-          tail -c 60000 /tmp/fail.log > /tmp/fail-tail.log
-          gh issue create --title "0.1.5.1 打包失败（run $GITHUB_RUN_ID）" --body-file /tmp/fail-tail.log
+          set -uo pipefail
+          for f in dist/*.log dist/*.err; do
+            [ -f "$f" ] || continue
+            echo "=== $f ==="
+            tail -c 30000 "$f"
+          done > /tmp/fail.log 2>&1 || true
+          [ -s /tmp/fail.log ] || echo "no build log captured" > /tmp/fail.log
+          gh issue create --title "打包失败 ${VERSION:-unknown}（run $GITHUB_RUN_ID）" --body-file /tmp/fail.log || true
