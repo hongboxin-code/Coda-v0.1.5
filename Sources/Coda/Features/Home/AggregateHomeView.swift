@@ -131,7 +131,7 @@ private struct AggregateFeatureCard: View {
     var body: some View {
         Button(action: open) {
             FeaturedCard(provider: feature.provider, artwork: feature.artwork, headline: feature.headline,
-                         caption: feature.caption, detail: feature.detail)
+                         caption: feature.caption, detail: feature.detail, showsMark: feature.showsMark)
                 #if os(macOS)
                 // Inside the label, so the button scales with its card.
                 .overlay(alignment: .topTrailing) { playButton }
