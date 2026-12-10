@@ -1,7 +1,7 @@
 name: IPA
 
 # 只出包：跳过单测、跳过 macOS，直接 archive + 打包未签名 IPA。
-# 产物是 Payload/CodaIOS.app 的 zip，可直接给 TrollStore / Sideloadly / AltStore 重签安装。
+# 编译失败时把 error: 行写进 run 的 Summary，方便直接看原因（不用展开那几万行日志）。
 on:
   push:
     branches:
@@ -40,10 +40,6 @@ jobs:
           swift --version
           echo '--- listed modes ---'
           git ls-files -s Scripts/ | head -n 20
-          echo '--- on disk ---'
-          ls -l Scripts/ | head -n 20
-          echo '--- ios dir ---'
-          ls ios/
 
       # 唯一作用是删掉 CarPlay 覆盖文件；全新 checkout 里本来就不存在，
       # 所以这一步失败不应该挡住出包，只把原因打到日志里。
@@ -70,6 +66,8 @@ jobs:
           echo "build_number=${BUILD_NUMBER:-1}" >> "$GITHUB_OUTPUT"
 
       - name: Build and package unsigned IPA
+        id: build
+        continue-on-error: true
         env:
           MARKETING_VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
@@ -77,24 +75,47 @@ jobs:
           ARCHIVE_PATH: build/Coda-unsigned.xcarchive
           DERIVED_DATA_PATH: build/DerivedData
           CONFIG: ${{ inputs.configuration || 'Debug' }}
-        run: bash Scripts/build-ipa.sh "$CONFIG"
+        run: |
+          set -o pipefail
+          bash Scripts/build-ipa.sh "$CONFIG" 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Summarize
+        if: always()
         run: |
-          ls -lh dist/
+          ls -lh dist/ 2>/dev/null || true
+          LOG="$RUNNER_TEMP/build.log"
           {
             echo "### 未签名 IPA"
             echo ""
-            echo "- 配置：\`${{ inputs.configuration || 'Debug' }}\`"
-            echo "- 版本：\`${{ steps.meta.outputs.version }}\`（build ${{ steps.meta.outputs.build_number }}）"
-            echo "- commit：\`${GITHUB_SHA::7}\`"
-            echo "- 文件：\`dist/Coda-unsigned.ipa\`"
+            echo "- 配置：`${{ inputs.configuration || 'Debug' }}`"
+            echo "- 版本：`${{ steps.meta.outputs.version }}`（build ${{ steps.meta.outputs.build_number }}）"
+            echo "- commit：`${GITHUB_SHA::7}`"
+            if [ "${{ steps.build.outcome }}" = "success" ]; then
+              echo "- 结果：成功，产物 \`dist/Coda-unsigned.ipa\`"
+            else
+              echo "- 结果：❌ 构建失败（xcodebuild / 脚本报错）"
+              echo ""
+              echo '#### 报错行'
+              echo '```'
+              grep -nE 'error:|fatal error|BUILD FAILED|The following build commands failed|Command .* failed' "$LOG" 2>/dev/null | head -n 60 || echo '(没匹配到 error: 行)'
+              echo '```'
+              echo ""
+              echo '#### 日志末尾 40 行'
+              echo '```'
+              tail -n 40 "$LOG" 2>/dev/null || true
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA
+        if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: Coda-unsigned-ipa-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.build_number }}
           path: dist/*.ipa
           retention-days: 7
           if-no-files-found: error
+
+      - name: Fail when build failed
+        if: steps.build.outcome != 'success'
+        run: exit 1
