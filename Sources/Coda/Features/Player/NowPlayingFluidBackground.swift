@@ -16,6 +16,9 @@ struct NowPlayingFluidBackground: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var visibility = MainWindowVisibility.shared
+    /// 播放页背景风格：流体（本页的 ArtworkFlow）/ 流光 / 熔岩。写在设置里，
+    /// 改完立即生效，不需要重建播放页。
+    @AppStorage(PlayerBackdropStyle.storageKey) private var backdropStyle = PlayerBackdropStyle.artworkFlow
 
     private var allowsAnimation: Bool {
         #if os(iOS)
@@ -32,10 +35,21 @@ struct NowPlayingFluidBackground: View {
     }
 
     var body: some View {
-        FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
-            running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
-            dark: colorScheme == .dark, increasedContrast: contrast == .increased,
-            reduceMotion: reduceMotion)
+        Group {
+            if backdropStyle == .artworkFlow {
+                FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
+                    running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
+                    dark: colorScheme == .dark, increasedContrast: contrast == .increased,
+                    reduceMotion: reduceMotion)
+            } else {
+                // 流光 / 熔岩：独立 Metal 渲染器，和流体互不影响，共用同一份频谱与节拍模型。
+                NowPlayingShaderBackdrop(artwork: artwork, artworkKey: artworkKey, colors: colors,
+                    style: backdropStyle,
+                    running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
+                    dark: colorScheme == .dark, increasedContrast: contrast == .increased,
+                    reduceMotion: reduceMotion)
+            }
+        }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .ignoresSafeArea()
