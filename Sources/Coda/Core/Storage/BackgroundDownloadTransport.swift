@@ -51,8 +51,10 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
     let inbox: URL
     let continuation: AsyncStream<DownloadTransportEvent>.Continuation
     /// Called instead of reporting a failure when the system refuses the
-    /// background session itself, so the transfer can move to a foreground one.
-    var backgroundUnavailable: (@Sendable (_ token: String, _ request: URLRequest?) -> Void)?
+    /// background session itself, so the transfer can move to a foreground
+    /// one. Carries the task so the move only happens while this task is
+    /// still the token's live transfer.
+    var backgroundUnavailable: (@Sendable (_ token: String, _ request: URLRequest?, _ task: URLSessionTask) -> Void)?
     private var progressDates: [String: Date] = [:]
 
     init(inbox: URL, continuation: AsyncStream<DownloadTransportEvent>.Continuation) {
@@ -80,6 +82,16 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
             continuation.yield(.finished(receipt))
         } catch {
             let error = error as NSError
+            // A re-signed (sideloaded) build can be denied read access to the
+            // file the system daemon hands over (NSCocoaErrorDomain 513/257),
+            // even though the transfer itself finished. Move the task — and
+            // with it every later one — to the in-process session, whose
+            // files this sandbox can always read.
+            if session.configuration.identifier != nil, Self.sandboxPermissionDenied(error),
+               let fallback = backgroundUnavailable {
+                fallback(token, downloadTask.originalRequest, downloadTask)
+                return
+            }
             continuation.yield(.failed(token: token, domain: error.domain, code: error.code, resumeData: nil))
         }
     }
@@ -104,7 +116,7 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
         guard let error = error as NSError? else { return }
         if session.configuration.identifier != nil, error.domain == NSURLErrorDomain,
            Self.backgroundSessionUnavailableCodes.contains(error.code), let fallback = backgroundUnavailable {
-            fallback(token, task.originalRequest)
+            fallback(token, task.originalRequest, task)
             return
         }
         if task.response == nil, let url = task.currentRequest?.url ?? task.originalRequest?.url {
@@ -129,6 +141,15 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
         NSURLErrorCannotCreateFile,
         NSURLErrorCannotMoveFile,
     ]
+
+    /// The system daemon handed over a file this process is not allowed to
+    /// read or write — the same re-signed (sideloaded) build signature as the
+    /// codes above, seen when moving a finished download out of its
+    /// temporary location.
+    static func sandboxPermissionDenied(_ error: NSError) -> Bool {
+        error.domain == NSCocoaErrorDomain
+            && [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(error.code)
+    }
 
     static func validToken(_ value: String) -> Bool {
         let parts = value.split(separator: ".")
@@ -165,8 +186,8 @@ final class BackgroundDownloadTransport: DownloadTransport {
         queue.maxConcurrentOperationCount = 1
         session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
         if backgroundIdentifier != nil {
-            delegate.backgroundUnavailable = { [weak self] token, request in
-                Task { @MainActor in self?.moveToForeground(token: token, request: request) }
+            delegate.backgroundUnavailable = { [weak self] token, request, task in
+                Task { @MainActor in self?.moveToForeground(token: token, request: request, task: task) }
             }
         }
     }
@@ -187,19 +208,21 @@ final class BackgroundDownloadTransport: DownloadTransport {
         return created
     }
 
-    private func moveToForeground(token: String, request: URLRequest?) {
-        // Paused, cancelled or restarted meanwhile: the manager no longer expects this task.
-        guard tasks[token]?.state == .completed else { return }
+    private func moveToForeground(token: String, request: URLRequest?, task: URLSessionTask) {
+        // Paused, cancelled or restarted meanwhile: the manager no longer
+        // expects this task. Identity, not state: a download that just
+        // delivered its file may still report `.running`.
+        guard tasks[token] === task else { return }
         guard let request else {
             tasks[token] = nil
             delegate.continuation.yield(.failed(token: token, domain: NSURLErrorDomain,
                                                 code: NSURLErrorBackgroundSessionInUseByAnotherProcess, resumeData: nil))
             return
         }
-        let task = makeForegroundSession().downloadTask(with: request)
-        task.taskDescription = token
-        tasks[token] = task
-        task.resume()
+        let restarted = makeForegroundSession().downloadTask(with: request)
+        restarted.taskDescription = token
+        tasks[token] = restarted
+        restarted.resume()
     }
 
     func restoreTasks() async -> [String: Int64] {
