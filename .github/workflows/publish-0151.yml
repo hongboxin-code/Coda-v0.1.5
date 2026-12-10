@@ -1,0 +1,94 @@
+name: Publish 0.1.5.1
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/publish-0151.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: publish-0151
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  publish:
+    name: Build and publish 0.1.5.1
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      VERSION: '0.1.5.1'
+      TAG: 'v0.1.5.1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Prepare workspace
+        run: |
+          set -euo pipefail
+          chmod +x Scripts/*.sh || true
+          mkdir -p dist
+          git rev-list --count HEAD > build-number.txt
+          echo "building $VERSION from $(git rev-parse --short HEAD), build $(cat build-number.txt)"
+
+      - name: Build macOS app
+        env:
+          ARCHES: 'arm64 x86_64'
+          MARKETING_VERSION: '0.1.5.1'
+          CODA_SPARKLE_PUBLIC_ED_KEY: ${{ vars.CODA_SPARKLE_PUBLIC_ED_KEY }}
+        run: |
+          set -euo pipefail
+          export BUILD_NUMBER="$(cat build-number.txt)"
+          bash Scripts/build-app.sh release
+          ditto -c -k --sequesterRsrc --keepParent '.build/app/Coda.app' "dist/Coda-${VERSION}-macOS.zip"
+          ls -lh dist
+
+      - name: Configure iOS build
+        run: bash Scripts/configure-ios.sh
+
+      - name: Build and package unsigned IPA
+        env:
+          MARKETING_VERSION: '0.1.5.1'
+          OUTPUT_IPA: dist/Coda-0.1.5.1-unsigned.ipa
+          ARCHIVE_PATH: build/Coda-unsigned.xcarchive
+          DERIVED_DATA_PATH: build/DerivedData
+        run: |
+          set -euo pipefail
+          export BUILD_NUMBER="$(cat build-number.txt)"
+          bash Scripts/build-ipa.sh Release
+
+      - name: Assemble release notes and AltStore source
+        run: |
+          set -euo pipefail
+          bash Scripts/release-notes.sh "$VERSION" > dist/body.md
+          bash Scripts/altstore-source.sh "$VERSION" "dist/Coda-${VERSION}-unsigned.ipa" "dist/body.md" > dist/altstore.json
+          ls -lh dist
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSETS=("dist/Coda-${VERSION}-macOS.zip" "dist/Coda-${VERSION}-unsigned.ipa" "dist/altstore.json")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --title "Coda $VERSION (IPA + macOS)" --notes-file dist/body.md
+          else
+            gh release create "$TAG" "${ASSETS[@]}" --target "$GITHUB_SHA" --title "Coda $VERSION (IPA + macOS)" --notes-file dist/body.md
+          fi
+
+      - name: Dump failure log to issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run view "$GITHUB_RUN_ID" --log-failed > /tmp/fail.log 2>&1 || true
+          tail -c 60000 /tmp/fail.log > /tmp/fail-tail.log
+          gh issue create --title "0.1.5.1 打包失败（run $GITHUB_RUN_ID）" --body-file /tmp/fail-tail.log
