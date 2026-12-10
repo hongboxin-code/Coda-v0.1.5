@@ -222,6 +222,9 @@ struct AggregateFeature: Identifiable {
     let action: AggregateFeatureAction
     /// Songs behind the card, when they are already loaded.
     var tracks: [Track] = []
+    /// Radar covers already print the platform's own mark in their corner;
+    /// the badge Coda draws would sit on top of it.
+    var showsMark: Bool = true
 
     var playlistID: Int? {
         switch action {
@@ -323,7 +326,8 @@ final class AggregateHomeModel: ObservableObject {
                              artwork: .cover(radar.coverURL?.resizedImageURL(512)), headline: radar.title,
                              caption: String(localized: "专属雷达"),
                              detail: radar.subtitle ?? String(localized: "为你推荐的专属雷达"),
-                             action: .open(.radarPlaylist(radar.id)))
+                             action: .open(.radarPlaylist(radar.id)),
+                             showsMark: false)
         }
         let known = Set(home.radars.map(\.id))
         covers += home.featuredPlaylists.filter { !known.contains($0.id) }.prefix(max(0, 4 - covers.count)).map { playlist in
