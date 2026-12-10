@@ -46,6 +46,8 @@ struct SettingsView: View {
         Form {
             Group {
                 MusicAccountsSection(presentation: accountsPresentation)
+                // 流体 / 流光 / 熔岩：写在 UserDefaults 里，播放页即时生效。
+                PlayerBackdropSection()
                 #if os(macOS)
 
                 AutoMixSettingsSection()
