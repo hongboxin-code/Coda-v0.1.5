@@ -1,0 +1,87 @@
+name: IPA
+
+# 只出包：跳过单测、跳过 macOS，直接 archive + 打包未签名 IPA。
+# 产物是 Payload/CodaIOS.app 的 zip，可直接给 TrollStore / Sideloadly / AltStore 重签安装。
+on:
+  push:
+    branches:
+      - feature/backdrop-styles
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Debug 更快，Release 更接近正式包'
+        type: choice
+        options:
+          - Debug
+          - Release
+        default: Debug
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: 未签名 IPA
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Configure default iOS build
+        run: make configure
+
+      - name: Cache Xcode SwiftPM packages
+        uses: actions/cache@v5
+        with:
+          path: build/DerivedData/SourcePackages
+          key: ${{ runner.os }}-ipa-spm-${{ hashFiles('Package.swift', 'ios/CodaIOS.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-ipa-spm-
+
+      - name: Resolve version and build number
+        id: meta
+        run: |
+          MARKETING_VERSION="$(awk -F'[[:space:]=]+' '$1 == "MARKETING_VERSION" { print $2; exit }' "Sources/iOS&iPadOS/Config/Shared.xcconfig")"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          echo "version=${MARKETING_VERSION:-0.1.5}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER:-1}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package unsigned IPA
+        env:
+          MARKETING_VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          OUTPUT_IPA: dist/Coda-${{ steps.meta.outputs.version }}-unsigned.ipa
+          ARCHIVE_PATH: build/Coda-unsigned.xcarchive
+          DERIVED_DATA_PATH: build/DerivedData
+          CONFIG: ${{ inputs.configuration || 'Debug' }}
+        run: bash Scripts/build-ipa.sh "$CONFIG"
+
+      - name: Summarize
+        run: |
+          ls -lh dist/
+          {
+            echo "### 未签名 IPA"
+            echo ""
+            echo "- 配置：\`${{ inputs.configuration || 'Debug' }}\`"
+            echo "- 版本：\`${{ steps.meta.outputs.version }}\`（build ${{ steps.meta.outputs.build_number }}）"
+            echo "- commit：\`${GITHUB_SHA::7}\`"
+            echo "- 文件：\`dist/Coda-${{ steps.meta.outputs.version }}-unsigned.ipa\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: Coda-unsigned-ipa-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.build_number }}
+          path: dist/*.ipa
+          retention-days: 7
+          if-no-files-found: error
