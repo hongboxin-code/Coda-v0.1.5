@@ -6,9 +6,9 @@ import os
 
 /// 流体 / 熔岩 两套播放页背景。
 ///
-/// 两套共用同一个构图：**模糊过的封面当底图**，只放大一点、极慢漂移，形状和
-/// 颜色结构始终不变；上面叠一层“封面颜色游走”，色块颜色取自封面固定点位，
-/// 位置按自己的固定转速绕圈，所以整屏颜色一直在走。
+/// **不铺封面图，也不铺模糊图**：底色是从封面提取的纯颜色渐变，只有颜色块
+/// 在全屏游走。所以画面看不到封面的任何轮廓、文字、构图，只有这张图的颜色
+/// 在慢慢流。
 ///
 /// 动画时间只跟真实时间走（暂停时停），**不跟节拍重启**：音频只做幅度上的
 /// 微调，没有频谱数据也照常流动，不会出现“等一拍就停一下”。
@@ -183,8 +183,8 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         return command
     }
 
-    /// MSL 作为库源码编译，和 ArtworkFlow 一致：不依赖 iOS 17+ 的 layerEffect，
-    /// 也不需要找 bundle 里的 metallib。
+    /// MSL 作为库源码编译：不依赖 iOS 17+ 的 layerEffect，也不需要找 bundle 里的 metallib。
+    /// 纹理只当“调色盘”用：只在固定锚点上取样颜色，不铺满屏幕。
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
@@ -208,7 +208,20 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         return dot(color, float3(0.299, 0.587, 0.114));
     }
 
-    // 五个取色锚点：色相只从这张封面的这些位置来，不凭空造颜色。
+    // 把取到的颜色亮度拉到中等，避免某块颜色太暗或太亮吃掉其它颜色。
+    float3 boostTone(float3 c) {
+        float l = max(lum(c), 0.03);
+        c *= clamp(0.58 / l, 0.45, 3.2);
+        return clamp(c, 0.0, 1.0);
+    }
+
+    // 封面只做“取色盘”：在固定锚点取色，完全不呈现原图结构。
+    float3 paletteTone(texture2d<float> image, float2 anchor) {
+        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
+        return boostTone(image.sample(sampling, clamp(anchor, float2(0.02), float2(0.98))).rgb);
+    }
+
+    // 五个游走色块：颜色来自封面五个固定点位，位置按自己的固定转速绕圈。
     constant float2 washAnchor[5] = {
         float2(0.22, 0.28), float2(0.78, 0.22), float2(0.52, 0.56),
         float2(0.16, 0.78), float2(0.84, 0.74)
@@ -220,16 +233,9 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
     };
     constant float washPhase[5] = { 0.0, 1.27, 2.61, 3.94, 5.18 };
 
-    // 底图 UV：只放大一点 + 极慢漂移，任何时刻都能看清模糊封面的结构。
-    float2 coverUV(float2 uv, float t, float zoom) {
-        float2 drift = float2(sin(t * 0.047), cos(t * 0.039)) * 0.012;
-        return clamp((uv - 0.5) * zoom + 0.5 + drift, 0.0, 1.0);
-    }
-
-    // 颜色游走：位置按固定转速绕圈，完全由时间驱动，没有节拍也会一直走。
+    // 色块层：位置完全由时间驱动，没有节拍也会一直走；返回加权平均色和覆盖度。
     float3 washLayer(texture2d<float> image, float2 uv, constant Uniforms &u,
                      float spread, float softness, thread float &weight) {
-        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
         float t = u.time;
         float2 aspect = u.size / min(u.size.x, u.size.y);
         float3 total = float3(0.0);
@@ -239,9 +245,7 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
             float2 center = washAnchor[i] + float2(
                 sin(t * 0.055 * washSpeed[i].x + phase),
                 cos(t * 0.048 * washSpeed[i].y + phase * 1.7)) * spread;
-            float3 tone = image.sample(sampling, washAnchor[i]).rgb;
-            // 比原图稍浓一点，避免游走层被底图吃掉。
-            tone = mix(tone, float3(lum(tone)), -0.18);
+            float3 tone = paletteTone(image, washAnchor[i]);
             float2 delta = (uv - center) * aspect;
             float falloff = exp(-dot(delta, delta) / softness);
             total += tone * falloff;
@@ -250,32 +254,41 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         return total / max(weight, 0.001);
     }
 
-    // 流体：模糊封面打底 + 封面颜色全屏缓慢游走。底图结构不变，只有色块在走。
-    float3 fluidComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
-        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
-        float t = u.time;
-        float3 base = image.sample(sampling, coverUV(uv, t, 0.90)).rgb;
-        float weight = 0.0;
-        float3 wash = washLayer(image, uv, u, 0.34, 0.20, weight);
-        // 呼吸只跟时间走，音频是加法而不是触发器，所以没有鼓点也不会冻住。
-        float breath = 0.5 + 0.06 * sin(t * 0.31) + 0.05 * u.energy + 0.04 * u.pulse;
-        float amount = clamp(breath * min(weight, 1.6), 0.0, 0.58);
-        return mix(base, wash, amount);
+    // 纯颜色底色：三块取色做柔和渐变，画面里没有任何图片轮廓。
+    float3 colorBase(texture2d<float> image, float2 uv, float gain) {
+        float3 top = paletteTone(image, float2(0.30, 0.16));
+        float3 bottom = paletteTone(image, float2(0.74, 0.84));
+        float3 side = paletteTone(image, float2(0.14, 0.58));
+        float3 gradient = mix(top, bottom, smoothstep(0.0, 1.0, uv.y));
+        gradient = mix(gradient, side, 0.35 * (1.0 - smoothstep(0.0, 0.80, uv.y)));
+        return gradient * gain;
     }
 
-    // 熔岩：同样的底图压暗成岩体，封面颜色化成发光岩浆在全屏流动。
-    float3 lavaComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
-        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
+    // 流体：封面取色铺的底色 + 五块封面取色在全屏缓慢游走。
+    float3 fluidComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
         float t = u.time;
-        float3 base = image.sample(sampling, coverUV(uv, t, 0.92)).rgb;
+        float3 base = colorBase(image, uv, 0.46);
         float weight = 0.0;
-        float3 wash = washLayer(image, uv, u, 0.42, 0.105, weight);
-        float body = smoothstep(0.22, 1.15, weight);
-        float breath = 0.5 + 0.05 * sin(t * 0.27) + 0.05 * u.energy + 0.03 * u.pulse;
-        // 底图压暗成岩体，模糊封面的结构还在；色块当成发光岩浆。
-        float3 rock = mix(base * 0.40, float3(0.020, 0.020, 0.026), 0.34);
-        float3 color = rock + wash * (0.62 + 0.70 * body) * (0.80 + breath);
-        color += wash * pow(body, 3.0) * 0.30;
+        float3 wash = washLayer(image, uv, u, 0.46, 0.16, weight);
+        float cover = clamp(weight * 1.35, 0.0, 1.0);
+        // 呼吸只跟时间走，音频只是加法，所以安静段落也不会冻住。
+        float amount = clamp(0.30 + 0.10 * sin(t * 0.23) + 0.06 * u.energy, 0.0, 0.70) * cover;
+        float3 color = mix(base, wash, amount);
+        color += wash * cover * 0.16;
+        return color;
+    }
+
+    // 熔岩：同样只有颜色。底色压到近黑的深色，取色块当成发光岩浆在全屏流。
+    float3 lavaComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
+        float t = u.time;
+        float3 base = colorBase(image, uv, 0.13);
+        base = mix(base, float3(0.018, 0.016, 0.022), 0.42);
+        float weight = 0.0;
+        float3 wash = washLayer(image, uv, u, 0.50, 0.075, weight);
+        float body = smoothstep(0.28, 1.20, weight);
+        float glow = 0.85 + 0.06 * sin(t * 0.19) + 0.05 * u.energy;
+        float3 color = base + wash * (0.42 + 1.05 * body) * glow;
+        color += wash * pow(body, 2.2) * 0.32;
         return color;
     }
 
@@ -307,7 +320,7 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         else if (u.blend <= 0.001) color = fluidComposition(previous, v.uv, u);
         else color = mix(fluidComposition(previous, v.uv, u),
                          fluidComposition(current, v.uv, u), u.blend);
-        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.35, 0.82, 0.64, 0.05, 0.16), 1.0);
+        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.45, 0.84, 0.66, 0.05, 0.16), 1.0);
     }
 
     fragment float4 lavaFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
@@ -317,12 +330,12 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         if (u.blend >= 0.999) color = lavaComposition(current, v.uv, u);
         else if (u.blend <= 0.001) color = lavaComposition(previous, v.uv, u);
         else color = mix(lavaComposition(previous, v.uv, u), lavaComposition(current, v.uv, u), u.blend);
-        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.2, 0.62, 0.46, 0.10, 0.30), 1.0);
+        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.5, 0.78, 0.58, 0.12, 0.34), 1.0);
     }
     """
 }
 
-/// 与 `ArtworkFlowPreparation` 同一套模糊比例，只是自己上传一份半浮点纹理。
+/// 封面只用来取色，所以可以模糊得更狠：颜色更稳，也不会留下任何轮廓。
 enum ShaderBackdropPreparation {
     private static let context = CIContext(options: [
         .cacheIntermediates: false, .workingFormat: CIFormat.RGBAh.rawValue
@@ -352,7 +365,7 @@ enum ShaderBackdropPreparation {
     }
 }
 
-/// 关掉播放页再打开同一首，直接复用上次的模糊纹理。
+/// 关掉播放页再打开同一首，直接复用上次的取色纹理。
 actor ShaderBackdropTextureCache {
     static let shared = ShaderBackdropTextureCache()
     private var tasks: [String: Task<MTLTexture?, Never>] = [:]
