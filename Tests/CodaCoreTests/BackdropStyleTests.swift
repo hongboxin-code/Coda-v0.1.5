@@ -2,9 +2,10 @@ import Testing
 @testable import CodaCore
 
 @Suite struct BackdropStyleTests {
+    /// 旧的 `luminous` 值必须继续有效，否则已选流体的用户会被重置回默认。
     @Test func styleRawValuesAreStable() {
         #expect(PlayerBackdropStyle.artworkFlow.rawValue == "artworkFlow")
-        #expect(PlayerBackdropStyle.luminous.rawValue == "luminous")
+        #expect(PlayerBackdropStyle.fluid.rawValue == "luminous")
         #expect(PlayerBackdropStyle.lava.rawValue == "lava")
         #expect(PlayerBackdropStyle.storageKey == "player.backdropStyle")
         #expect(PlayerBackdropStyle.allCases.count == 3)
@@ -27,5 +28,16 @@ import Testing
         #expect(MemoryLayout<Uniforms>.offset(of: \\.melody) == 100)
         #expect(MemoryLayout<Uniforms>.offset(of: \\.detail) == 104)
         #expect(MemoryLayout<Uniforms>.stride == 112)
+    }
+
+    /// 时间必须独立于音频推进，否则暂停频谱就会冻住画面。
+    @Test func motionClockDoesNotDependOnBands() {
+        var motion = FluidBackgroundMotion()
+        for _ in 0..<8 { motion.advance(delta: 1.0 / 60.0, levels: [], flowing: true) }
+        #expect(motion.time > 0)
+        #expect(motion.bands.allSatisfy { $0 == 0 })
+        var paused = FluidBackgroundMotion()
+        for _ in 0..<8 { paused.advance(delta: 1.0 / 60.0, levels: [1, 1, 1, 1, 1, 1], flowing: false) }
+        #expect(paused.time == 0)
     }
 }
