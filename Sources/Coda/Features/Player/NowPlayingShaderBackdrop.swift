@@ -191,7 +191,7 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
             guard let a = fieldA, let b = fieldB else { slots.signal(); return nil }
             encode(command, pipeline: fieldPipeline, color: a, uniforms: &uniforms,
                    palette: palette, step: nil, textures: [])
-            // veil 的模糊步长是“按高度归一化”的，横向要除纵横比。
+            // veil 的模糊步长按高度归一化，横向要除纵横比。
             encode(command, pipeline: blur, color: b, uniforms: &uniforms, palette: nil,
                    step: SIMD4<Float>(0.02475 / aspect, 0, 0, 0), textures: [a])
             encode(command, pipeline: blur, color: a, uniforms: &uniforms, palette: nil,
@@ -266,7 +266,7 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
                                   texture2d<float> previous [[texture(1)]]) {
         float t = u.time;
         float2 p = (v.uv - 0.5) * 0.8;
-        // warpMix：acos(sin(pi t / 1.75))  →  平滑阶跃，纯时间驱动
+        // warpMix：acos(sin(pi t / 1.75)) → 平滑阶跃，纯时间驱动
         float s0 = clamp(sin(3.14159265 * t / 1.75), -1.0, 1.0);
         float w0 = acos(s0) / 3.14159265;
         float warpMix = w0 * w0 * (3.0 - 2.0 * w0);
@@ -379,10 +379,10 @@ enum ShaderBackdropPreparation {
         let scale = min(1.0, limit / Double(max(image.width, image.height)))
         let width = max(1, Int(Double(image.width) * scale))
         let height = max(1, Int(Double(image.height) * scale))
-        var scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let resized = source.transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
         // veil: sigma = hypot(w, h) * 0.0454，短边视角大约 6.4%
         let sigma = 0.064 * Double(min(width, height))
-        scaled = scaled
+        let scaled = resized
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: sigma])
             .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
@@ -434,11 +434,12 @@ enum ShaderBackdropPreparation {
         func luma(_ color: SIMD3<Float>) -> Float {
             color.x * 0.2126 + color.y * 0.7152 + color.z * 0.0722
         }
-        func extreme(_ pick: (Float, Float) -> Bool) -> SIMD3<Float> {
+        func extreme(_ pick: (SIMD3<Float>, SIMD3<Float>) -> Bool) -> SIMD3<Float> {
             colors.reduce(colors[0]) { pick($1, $0) ? $1 : $0 }
         }
-        let secondary = extreme { distance(primary, $0) * (chroma($0) + 0.12)
-            > distance(primary, $1) * (chroma($1) + 0.12) }
+        let secondary = extreme {
+            distance(primary, $0) * (chroma($0) + 0.12) > distance(primary, $1) * (chroma($1) + 0.12)
+        }
         let darkest = colors.reduce(colors[0]) { luma($1) < luma($0) ? $1 : $0 }
         let third = colors[side * 2 + 1]
         let fourth = colors[side * 5 + 6]
@@ -668,7 +669,7 @@ final class ShaderBackdropNativeView: PlatformView {
         preparation?.cancel()
         guard let renderer else { return }
         preparation = Task { [weak self] in
-            guard let result = await ShaderBackdropTextureCache.shared.prepare(image, key: key, renderer: renderer)
+            guard let result = await ShaderBackdropTextureCache.shared.prepare(image, key: key, renderer: renderer) else { return }
             guard !Task.isCancelled, let self, self.artworkID == id else { return }
             self.paletteFrom = self.currentPalette()
             self.paletteTo = result.palette
@@ -710,7 +711,7 @@ final class ShaderBackdropNativeView: PlatformView {
         if surface?.frame != bounds { surface?.frame = bounds }
         CATransaction.commit()
         guard let surface, bounds.width > 0, bounds.height > 0 else { return }
-        // 模糊 / 低分辨率场都不需要高分辨率绘制表面，留点余量给文字对齐就行。
+        // 模糊 / 低分辨率场都不需要高分辨率绘制表面。
         let limit: CGFloat = ProcessInfo.processInfo.isLowPowerModeEnabled ? 640 : 960
         let fit = min(1, limit / max(bounds.width, bounds.height))
         let size = CGSize(width: max(1, (bounds.width * fit).rounded()),
