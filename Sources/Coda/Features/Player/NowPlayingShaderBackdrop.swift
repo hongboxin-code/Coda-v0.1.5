@@ -4,7 +4,14 @@ import QuartzCore
 import SwiftUI
 import os
 
-/// 流光 / 熔岩 两套播放页背景。
+/// 流体 / 熔岩 两套播放页背景。
+///
+/// 两套共用同一个构图：**模糊过的封面当底图**，只放大一点、极慢漂移，形状和
+/// 颜色结构始终不变；上面叠一层“封面颜色游走”，色块颜色取自封面固定点位，
+/// 位置按自己的固定转速绕圈，所以整屏颜色一直在走。
+///
+/// 动画时间只跟真实时间走（暂停时停），**不跟节拍重启**：音频只做幅度上的
+/// 微调，没有频谱数据也照常流动，不会出现“等一拍就停一下”。
 struct NowPlayingShaderBackdrop: View {
     let artwork: PlatformImage?
     let artworkKey: String?
@@ -56,19 +63,21 @@ private struct ShaderBackdropSurface: PlatformViewRepresentable {
     }
 }
 
-/// 两套着色器共用一个管线；每帧只改一组 uniform。
+/// 两套着色器各一条管线；每帧只改一组 uniform。
 final class ShaderBackdropRenderer: @unchecked Sendable {
+    // 首次创建设备 / 库 / 管线可能耗时几百毫秒，编译从不在 UI 线程发生。
     private static let preparation = Task.detached(priority: .userInitiated) { ShaderBackdropRenderer() }
     static func prepared() async -> ShaderBackdropRenderer { await preparation.value }
 
     let preparedOnMainThread: Bool
     let device: MTLDevice?
     let queue: MTLCommandQueue?
-    private let luminousPipeline: MTLRenderPipelineState?
+    private let fluidPipeline: MTLRenderPipelineState?
     private let lavaPipeline: MTLRenderPipelineState?
     private let slots = DispatchSemaphore(value: 3)
     private static let logger = Logger(subsystem: "wow.caicai.coda", category: "BackdropStyle")
 
+    /// 与 MSL 里的 `Uniforms` 一一对应；两边都把 SIMD4 字段对齐到 16 字节。
     struct Uniforms {
         var size: SIMD2<Float>
         var time: Float
@@ -131,19 +140,19 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         }
 
         let library = try? device?.makeLibrary(source: Self.shader, options: nil)
-        luminousPipeline = makePipeline(library, "luminousFragment")
+        fluidPipeline = makePipeline(library, "fluidFragment")
         lavaPipeline = makePipeline(library, "lavaFragment")
     }
 
     func pipeline(for style: PlayerBackdropStyle) -> MTLRenderPipelineState? {
         switch style {
-        case .luminous: return luminousPipeline
+        case .fluid: return fluidPipeline
         case .lava: return lavaPipeline
-        case .artworkFlow: return luminousPipeline
+        case .artworkFlow: return fluidPipeline
         }
     }
 
-    var isAvailable: Bool { luminousPipeline != nil && lavaPipeline != nil && queue != nil }
+    var isAvailable: Bool { fluidPipeline != nil && lavaPipeline != nil && queue != nil }
 
     @discardableResult
     func render(target: MTLTexture, current: MTLTexture?, previous: MTLTexture?,
@@ -174,6 +183,8 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         return command
     }
 
+    /// MSL 作为库源码编译，和 ArtworkFlow 一致：不依赖 iOS 17+ 的 layerEffect，
+    /// 也不需要找 bundle 里的 metallib。
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
@@ -193,28 +204,82 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         return { float4(p * 2.0 - 1.0, 0.0, 1.0), float2(p.x, 1.0 - p.y) };
     }
 
-    float2 rotatePoint(float2 p, float angle) {
-        float s = sin(angle), c = cos(angle);
-        return float2(c * p.x + s * p.y, c * p.y - s * p.x);
+    float lum(float3 color) {
+        return dot(color, float3(0.299, 0.587, 0.114));
     }
 
-    float hash21(float2 p) {
-        p = fract(p * float2(123.34, 456.21));
-        p += dot(p, p + 45.32);
-        return fract(p.x * p.y);
+    // 五个取色锚点：色相只从这张封面的这些位置来，不凭空造颜色。
+    constant float2 washAnchor[5] = {
+        float2(0.22, 0.28), float2(0.78, 0.22), float2(0.52, 0.56),
+        float2(0.16, 0.78), float2(0.84, 0.74)
+    };
+    // 每个色块自己的转速倍率，彼此不同步，就不会整屏一起“呼吸”。
+    constant float2 washSpeed[5] = {
+        float2(0.83, 0.61), float2(0.57, 0.97), float2(0.71, 0.44),
+        float2(0.49, 0.79), float2(0.91, 0.53)
+    };
+    constant float washPhase[5] = { 0.0, 1.27, 2.61, 3.94, 5.18 };
+
+    // 底图 UV：只放大一点 + 极慢漂移，任何时刻都能看清模糊封面的结构。
+    float2 coverUV(float2 uv, float t, float zoom) {
+        float2 drift = float2(sin(t * 0.047), cos(t * 0.039)) * 0.012;
+        return clamp((uv - 0.5) * zoom + 0.5 + drift, 0.0, 1.0);
     }
 
-    float valueNoise(float2 p) {
-        float2 i = floor(p);
-        float2 f = fract(p);
-        f = f * f * (3.0 - 2.0 * f);
-        float a = hash21(i);
-        float b = hash21(i + float2(1.0, 0.0));
-        float c = hash21(i + float2(0.0, 1.0));
-        float d = hash21(i + float2(1.0, 1.0));
-        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    // 颜色游走：位置按固定转速绕圈，完全由时间驱动，没有节拍也会一直走。
+    float3 washLayer(texture2d<float> image, float2 uv, constant Uniforms &u,
+                     float spread, float softness, thread float &weight) {
+        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
+        float t = u.time;
+        float2 aspect = u.size / min(u.size.x, u.size.y);
+        float3 total = float3(0.0);
+        weight = 0.0;
+        for (uint i = 0; i < 5; ++i) {
+            float phase = washPhase[i];
+            float2 center = washAnchor[i] + float2(
+                sin(t * 0.055 * washSpeed[i].x + phase),
+                cos(t * 0.048 * washSpeed[i].y + phase * 1.7)) * spread;
+            float3 tone = image.sample(sampling, washAnchor[i]).rgb;
+            // 比原图稍浓一点，避免游走层被底图吃掉。
+            tone = mix(tone, float3(lum(tone)), -0.18);
+            float2 delta = (uv - center) * aspect;
+            float falloff = exp(-dot(delta, delta) / softness);
+            total += tone * falloff;
+            weight += falloff;
+        }
+        return total / max(weight, 0.001);
     }
 
+    // 流体：模糊封面打底 + 封面颜色全屏缓慢游走。底图结构不变，只有色块在走。
+    float3 fluidComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
+        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
+        float t = u.time;
+        float3 base = image.sample(sampling, coverUV(uv, t, 0.90)).rgb;
+        float weight = 0.0;
+        float3 wash = washLayer(image, uv, u, 0.34, 0.20, weight);
+        // 呼吸只跟时间走，音频是加法而不是触发器，所以没有鼓点也不会冻住。
+        float breath = 0.5 + 0.06 * sin(t * 0.31) + 0.05 * u.energy + 0.04 * u.pulse;
+        float amount = clamp(breath * min(weight, 1.6), 0.0, 0.58);
+        return mix(base, wash, amount);
+    }
+
+    // 熔岩：同样的底图压暗成岩体，封面颜色化成发光岩浆在全屏流动。
+    float3 lavaComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
+        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
+        float t = u.time;
+        float3 base = image.sample(sampling, coverUV(uv, t, 0.92)).rgb;
+        float weight = 0.0;
+        float3 wash = washLayer(image, uv, u, 0.42, 0.105, weight);
+        float body = smoothstep(0.22, 1.15, weight);
+        float breath = 0.5 + 0.05 * sin(t * 0.27) + 0.05 * u.energy + 0.03 * u.pulse;
+        // 底图压暗成岩体，模糊封面的结构还在；色块当成发光岩浆。
+        float3 rock = mix(base * 0.40, float3(0.020, 0.020, 0.026), 0.34);
+        float3 color = rock + wash * (0.62 + 0.70 * body) * (0.80 + breath);
+        color += wash * pow(body, 3.0) * 0.30;
+        return color;
+    }
+
+    // 统一的收尾：饱和度、随外观的明暗、白字可读性上限、底部渐隐和抖动。
     float3 gradeBackdrop(float3 color, float2 uv, float2 pixel, constant Uniforms &u,
                          float saturation, float ceilingLight, float ceilingDark,
                          float bottomLight, float bottomDark) {
@@ -234,94 +299,15 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         return clamp(max(color, 0.015) + noise / 255.0, 0.0, 1.0);
     }
 
-    float3 kawaseBlur(texture2d<float> image, float2 uv, float2 offset) {
-        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
-        float3 color = image.sample(sampling, uv).rgb * 4.0;
-        color += image.sample(sampling, uv + float2( offset.x,  offset.y)).rgb;
-        color += image.sample(sampling, uv + float2(-offset.x,  offset.y)).rgb;
-        color += image.sample(sampling, uv + float2( offset.x, -offset.y)).rgb;
-        color += image.sample(sampling, uv + float2(-offset.x, -offset.y)).rgb;
-        return color * 0.125;
-    }
-
-    float3 luminousComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
-        float t = u.time;
-        float beat = u.pulse * 0.6 + u.melodyPulse * 0.25;
-        float2 texel = 1.0 / max(u.size, float2(1.0));
-        float weight = 1.0 - smoothstep(0.0, 0.72, length(uv - 0.5));
-        float2 q = uv * 2.6;
-        float n1 = valueNoise(q + float2(t * 0.32, -t * 0.26));
-        float n2 = valueNoise(q + float2(-t * 0.29, t * 0.31) + float2(37.1, 11.7));
-        float n3 = valueNoise(q * 2.2 + float2(t * 0.48, t * 0.41) + float2(71.3, 5.9));
-        float2 warp = (float2(n1, n2) - 0.5) * 2.0 + (float2(n3, 1.0 - n3) - 0.5) * 0.55;
-        float amount = 0.075 + u.energy * 0.02 + u.bandsLow.x * 0.03 + u.melody * 0.02 + beat * 0.02;
-        float2 flow = uv + warp * amount * (0.4 + 0.6 * weight);
-        float zoom = 1.0 + 0.025 * sin(t * 0.21) + u.energy * 0.01;
-        flow = rotatePoint((flow - 0.5) * zoom, 0.05 * sin(t * 0.12)) + 0.5;
-        flow = clamp(flow, 0.0, 1.0);
-        float radius = 2.4 + u.energy * 2.6 + u.bandsLow.y * 1.6;
-        float3 color = kawaseBlur(image, flow, texel * radius);
-        float luminance = dot(color, float3(0.299, 0.587, 0.114));
-        float shadow = 1.0 - smoothstep(0.0, 0.62, luminance);
-        color = mix(color, u.tintA.rgb, shadow * (0.30 + u.energy * 0.06));
-        float sweep = sin((flow.x + flow.y) * 3.4 - t * 0.55 + warp.x * 1.4);
-        color += u.tintB.rgb * pow(max(sweep, 0.0), 8.0) * (0.06 + beat * 0.10);
-        return color;
-    }
-
-    fragment float4 luminousFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
-                                     texture2d<float> current [[texture(0)]],
-                                     texture2d<float> previous [[texture(1)]]) {
+    fragment float4 fluidFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
+                                  texture2d<float> current [[texture(0)]],
+                                  texture2d<float> previous [[texture(1)]]) {
         float3 color;
-        if (u.blend >= 0.999) color = luminousComposition(current, v.uv, u);
-        else if (u.blend <= 0.001) color = luminousComposition(previous, v.uv, u);
-        else color = mix(luminousComposition(previous, v.uv, u),
-                         luminousComposition(current, v.uv, u), u.blend);
-        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.5, 0.80, 0.62, 0.05, 0.16), 1.0);
-    }
-
-    constant float2 lavaHome[6] = {
-        float2(0.26, 0.80), float2(0.74, 0.74), float2(0.30, 0.46),
-        float2(0.72, 0.42), float2(0.46, 0.18), float2(0.82, 0.16)
-    };
-
-    float lavaLevel(uint i, constant Uniforms &u) {
-        return i < 4 ? u.bandsLow[i] : u.bandsHigh[i - 4];
-    }
-
-    float3 lavaComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
-        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
-        float t = u.time;
-        float hit = clamp(u.pulse * 0.7 + u.bandsLow.x * 0.5, 0.0, 1.0);
-        float2 scale = u.size / min(u.size.x, u.size.y);
-        float2 drift = float2(valueNoise(uv * 2.2 + float2(t * 0.11, 0.0)),
-                              valueNoise(uv * 2.2 + float2(0.0, -t * 0.09) + 19.3)) - 0.5;
-        float2 p = uv + drift * (0.10 + u.energy * 0.03);
-        float field = 0.0;
-        float3 color = float3(0.0);
-        float weight = 0.0;
-        for (uint i = 0; i < 6; ++i) {
-            float level = lavaLevel(i, u);
-            float phase = float(i) * 1.63;
-            float2 home = lavaHome[i] + float2(sin(t * 0.07 + phase), cos(t * 0.05 + phase * 1.4)) * 0.05;
-            float2 delta = (p - home) * scale;
-            float radius = 0.30 + 0.04 * float(5 - i) + level * 0.10 + hit * 0.06;
-            float falloff = exp(-dot(delta, delta) / (radius * radius));
-            field += falloff * (0.45 + level * 0.85);
-            float3 cover = image.sample(sampling, clamp(home, float2(0.03), float2(0.97))).rgb;
-            float3 blob = mix(u.tintB.rgb, cover, 0.62);
-            blob = mix(blob, u.tintA.rgb, 0.30 + level * 0.22);
-            color += blob * falloff * (0.55 + level * 1.05);
-            weight += falloff;
-        }
-        color /= max(weight, 0.001);
-        float body = smoothstep(0.18, 0.95, field);
-        float3 deep = mix(u.tintB.rgb * 0.5, float3(0.015, 0.015, 0.022), 0.55);
-        float3 outc = mix(deep, color, body);
-        outc += color * pow(smoothstep(0.72, 1.15, field), 2.0) * (0.22 + hit * 0.30);
-        float vein = valueNoise(p * 6.5 + float2(t * 0.15, -t * 0.12));
-        outc += color * pow(vein, 3.0) * (0.16 + u.detail * 0.10);
-        return outc;
+        if (u.blend >= 0.999) color = fluidComposition(current, v.uv, u);
+        else if (u.blend <= 0.001) color = fluidComposition(previous, v.uv, u);
+        else color = mix(fluidComposition(previous, v.uv, u),
+                         fluidComposition(current, v.uv, u), u.blend);
+        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.35, 0.82, 0.64, 0.05, 0.16), 1.0);
     }
 
     fragment float4 lavaFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
@@ -331,11 +317,12 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         if (u.blend >= 0.999) color = lavaComposition(current, v.uv, u);
         else if (u.blend <= 0.001) color = lavaComposition(previous, v.uv, u);
         else color = mix(lavaComposition(previous, v.uv, u), lavaComposition(current, v.uv, u), u.blend);
-        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.2, 0.60, 0.46, 0.10, 0.30), 1.0);
+        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.2, 0.62, 0.46, 0.10, 0.30), 1.0);
     }
     """
 }
 
+/// 与 `ArtworkFlowPreparation` 同一套模糊比例，只是自己上传一份半浮点纹理。
 enum ShaderBackdropPreparation {
     private static let context = CIContext(options: [
         .cacheIntermediates: false, .workingFormat: CIFormat.RGBAh.rawValue
@@ -365,6 +352,7 @@ enum ShaderBackdropPreparation {
     }
 }
 
+/// 关掉播放页再打开同一首，直接复用上次的模糊纹理。
 actor ShaderBackdropTextureCache {
     static let shared = ShaderBackdropTextureCache()
     private var tasks: [String: Task<MTLTexture?, Never>] = [:]
@@ -391,6 +379,7 @@ actor ShaderBackdropTextureCache {
     }
 }
 
+/// 不在主线程上拿 drawable，也不排队过期帧。
 final class ShaderBackdropFrameProducer: @unchecked Sendable {
     struct Frame: @unchecked Sendable {
         let surface: CAMetalLayer
@@ -456,7 +445,7 @@ final class ShaderBackdropNativeView: PlatformView {
     private var running = false
     private var needsFrame = false
     private var reducedMotion = false
-    private var style: PlayerBackdropStyle = .luminous
+    private var style: PlayerBackdropStyle = .fluid
     private var motion = FluidBackgroundMotion()
     private var bandScratch = [Double](repeating: 0, count: FluidBackgroundMotion.bandCount)
     private var artworkID: ObjectIdentifier?
@@ -613,6 +602,8 @@ final class ShaderBackdropNativeView: PlatformView {
         drawFrame()
     }
 
+    /// 只要还在播放就持续走：不再用“谱子静止”去关掉渲染循环，
+    /// 否则安静段落会直接冻屏，下一个鼓点又跳起来。
     private func updateLink() {
         #if os(iOS)
         guard UIApplication.shared.applicationState != .background else {
@@ -621,8 +612,7 @@ final class ShaderBackdropNativeView: PlatformView {
         }
         #endif
         guard window != nil, surface != nil, current != nil,
-              running || needsFrame || previous != nil || abs(dark - targetDark) > 0.001
-                || (!reducedMotion && !motion.isAtRest) else {
+              running || needsFrame || previous != nil || abs(dark - targetDark) > 0.001 else {
             link?.invalidate()
             link = nil
             lastTime = nil
@@ -633,7 +623,7 @@ final class ShaderBackdropNativeView: PlatformView {
         let display = displayLink(target: target, selector: #selector(ShaderBackdropLinkTarget.step(_:)))
         #else
         let display = CADisplayLink(target: target, selector: #selector(ShaderBackdropLinkTarget.step(_:)))
-        display.preferredFramesPerSecond = 30
+        display.preferredFramesPerSecond = 60
         #endif
         display.add(to: .main, forMode: .common)
         link = display
@@ -642,8 +632,8 @@ final class ShaderBackdropNativeView: PlatformView {
     fileprivate func step(_ display: CADisplayLink) {
         let now = CACurrentMediaTime()
         guard let lastTime else { self.lastTime = now; return }
-        guard now - lastTime >= 1.0 / 32 else { return }
-        let delta = min(now - lastTime, 0.1)
+        // 不再做 30Hz 闸门：每帧都推进时间，画面不会一跳一跳。
+        let delta = min(max(now - lastTime, 0), 0.1)
         self.lastTime = now
         dark += (targetDark - dark) * Float(1 - exp(-delta / 0.25))
         tintA += (targetTintA - tintA) * Float(1 - exp(-delta / 0.35))
@@ -654,6 +644,7 @@ final class ShaderBackdropNativeView: PlatformView {
         for i in 0..<FluidBackgroundMotion.bandCount {
             bandScratch[i] = live ? Double(spectrum.backgroundLevel(at: i)) : 0
         }
+        // 时间轴只看真实时间；频谱只调幅度。
         motion.advance(delta: delta, levels: bandScratch, bassOnset: live ? Double(onsets.bass) : 0,
                        melodyOnset: live ? Double(onsets.melody) : 0, flowing: running)
         drawFrame()
