@@ -4,14 +4,16 @@ import QuartzCore
 import SwiftUI
 import os
 
-/// 流体 / 熔岩 两套播放页背景。
+/// 流体 / 熔岩，按 veil.music 的实际实现移植：
 ///
-/// **不铺封面图**：底色是封面取色后的颜色场。每个像素都是几块封面取色的
-/// 平滑混合，权重由缓慢漂移的低频噪声决定——所以整屏都有颜色、颜色在慢慢
-/// 换位，既不是一张图，也不是几个孤立的光斑。
+/// - 流体（对应 `MacShaders.MESH`）：先把封面重度高斯模糊（sigma ≈ 短边 × 6.4%），
+///   再用缓慢网格变形 + 60s 周期旋转去采样，最后饱和度 ×2、亮度 0.80~0.95。
+///   原本的构图在这么重的模糊下已经没了，只剩颜色铺满整屏在缓慢游走。
+/// - 熔岩（对应 `LavaBackdropView.FIELD`）：在 128px 高的低分辨率画布上用 5 个巨大
+///   椭圆（smooth-min 融合）画出连续色带，颜色取自封面（`LavaPalette` 的亮度口径），
+///   再两遍 9-tap 模糊、最后抖动输出。
 ///
-/// 动画时间只跟真实时间走（暂停时停），**不跟节拍重启**：音频只做幅度上的
-/// 微调，没有频谱数据也照常流动。
+/// 两套的动作都只跟真实时间走；音频只做幅度/尺寸的微调，不会重启时间轴。
 struct NowPlayingShaderBackdrop: View {
     let artwork: PlatformImage?
     let artworkKey: String?
@@ -63,9 +65,8 @@ private struct ShaderBackdropSurface: PlatformViewRepresentable {
     }
 }
 
-/// 两套着色器各一条管线；每帧只改一组 uniform。
+/// 四个通道：熔岩场 → 横向模糊 → 纵向模糊 → 输出；流体只走一个通道。
 final class ShaderBackdropRenderer: @unchecked Sendable {
-    // 首次创建设备 / 库 / 管线可能耗时几百毫秒，编译从不在 UI 线程发生。
     private static let preparation = Task.detached(priority: .userInitiated) { ShaderBackdropRenderer() }
     static func prepared() async -> ShaderBackdropRenderer { await preparation.value }
 
@@ -73,9 +74,17 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
     let device: MTLDevice?
     let queue: MTLCommandQueue?
     private let fluidPipeline: MTLRenderPipelineState?
-    private let lavaPipeline: MTLRenderPipelineState?
+    private let lavaFieldPipeline: MTLRenderPipelineState?
+    private let blurPipeline: MTLRenderPipelineState?
+    private let outputPipeline: MTLRenderPipelineState?
     private let slots = DispatchSemaphore(value: 3)
+    private var fieldA: MTLTexture?
+    private var fieldB: MTLTexture?
+    private var fieldSize = (0, 0)
     private static let logger = Logger(subsystem: "wow.caicai.coda", category: "BackdropStyle")
+
+    /// 熔岩场高度：veil 用 128，模糊后已经足够柔。
+    static let fieldHeight = 128
 
     /// 与 MSL 里的 `Uniforms` 一一对应；两边都把 SIMD4 字段对齐到 16 字节。
     struct Uniforms {
@@ -123,14 +132,15 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         self.device = device
         queue = device?.makeCommandQueue()
 
-        func makePipeline(_ library: MTLLibrary?, _ fragment: String) -> MTLRenderPipelineState? {
+        func makePipeline(_ library: MTLLibrary?, _ fragment: String,
+                          _ format: MTLPixelFormat) -> MTLRenderPipelineState? {
             guard let device, let library,
                   let vertexFunction = library.makeFunction(name: "backdropStyleVertex"),
                   let fragmentFunction = library.makeFunction(name: fragment) else { return nil }
             let descriptor = MTLRenderPipelineDescriptor()
             descriptor.vertexFunction = vertexFunction
             descriptor.fragmentFunction = fragmentFunction
-            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            descriptor.colorAttachments[0].pixelFormat = format
             do {
                 return try device.makeRenderPipelineState(descriptor: descriptor)
             } catch {
@@ -140,51 +150,90 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         }
 
         let library = try? device?.makeLibrary(source: Self.shader, options: nil)
-        fluidPipeline = makePipeline(library, "fluidFragment")
-        lavaPipeline = makePipeline(library, "lavaFragment")
+        fluidPipeline = makePipeline(library, "fluidFragment", .bgra8Unorm)
+        lavaFieldPipeline = makePipeline(library, "lavaFieldFragment", .rgba16Float)
+        blurPipeline = makePipeline(library, "blurFragment", .rgba16Float)
+        outputPipeline = makePipeline(library, "outputFragment", .bgra8Unorm)
     }
 
-    func pipeline(for style: PlayerBackdropStyle) -> MTLRenderPipelineState? {
-        switch style {
-        case .fluid: return fluidPipeline
-        case .lava: return lavaPipeline
-        case .artworkFlow: return fluidPipeline
-        }
+    var isAvailable: Bool {
+        fluidPipeline != nil && lavaFieldPipeline != nil && blurPipeline != nil
+            && outputPipeline != nil && queue != nil
     }
-
-    var isAvailable: Bool { fluidPipeline != nil && lavaPipeline != nil && queue != nil }
 
     @discardableResult
-    func render(target: MTLTexture, current: MTLTexture?, previous: MTLTexture?,
-                uniforms: Uniforms, style: PlayerBackdropStyle,
-                drawable: CAMetalDrawable? = nil) -> MTLCommandBuffer? {
-        guard let pipeline = pipeline(for: style), let queue,
-              slots.wait(timeout: .now()) == .success else { return nil }
+    func render(style: PlayerBackdropStyle, drawable: CAMetalDrawable,
+                current: MTLTexture?, previous: MTLTexture?,
+                uniforms: Uniforms, palette: [SIMD4<Float>]) -> MTLCommandBuffer? {
+        guard let queue, slots.wait(timeout: .now()) == .success else { return nil }
         guard let command = queue.makeCommandBuffer() else { slots.signal(); return nil }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
-            slots.signal()
-            return nil
+        var uniforms = uniforms
+        let isLava = style == .lava
+        if !isLava {
+            guard let pipeline = fluidPipeline, let current else { slots.signal(); return nil }
+            encode(command, pipeline: pipeline, color: drawable.texture, uniforms: &uniforms,
+                   palette: palette, step: nil, textures: [current, previous ?? current])
+        } else {
+            guard let fieldPipeline = lavaFieldPipeline, let blur = blurPipeline,
+                  let output = outputPipeline, let device else { slots.signal(); return nil }
+            let aspect = max(uniforms.size.x, 1) / max(uniforms.size.y, 1)
+            let height = Self.fieldHeight
+            let width = min(512, max(64, Int((Float(height) * aspect).rounded())))
+            if fieldSize != (width, height) || fieldA == nil {
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+                descriptor.usage = [.renderTarget, .shaderRead]
+                descriptor.storageMode = .private
+                fieldA = device.makeTexture(descriptor: descriptor)
+                fieldB = device.makeTexture(descriptor: descriptor)
+                fieldSize = (width, height)
+            }
+            guard let a = fieldA, let b = fieldB else { slots.signal(); return nil }
+            encode(command, pipeline: fieldPipeline, color: a, uniforms: &uniforms,
+                   palette: palette, step: nil, textures: [])
+            // veil 的模糊步长是“按高度归一化”的，横向要除纵横比。
+            encode(command, pipeline: blur, color: b, uniforms: &uniforms, palette: nil,
+                   step: SIMD4<Float>(0.02475 / aspect, 0, 0, 0), textures: [a])
+            encode(command, pipeline: blur, color: a, uniforms: &uniforms, palette: nil,
+                   step: SIMD4<Float>(0, 0.02475, 0, 0), textures: [b])
+            encode(command, pipeline: output, color: drawable.texture, uniforms: &uniforms,
+                   palette: nil, step: nil, textures: [a])
         }
-        var frameUniforms = uniforms
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-        if let current { encoder.setFragmentTexture(current, index: 0) }
-        if let source = previous ?? current { encoder.setFragmentTexture(source, index: 1) }
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        encoder.endEncoding()
-        if let drawable { command.present(drawable) }
+        command.present(drawable)
         let semaphore = slots
         command.addCompletedHandler { _ in semaphore.signal() }
         command.commit()
         return command
     }
 
-    /// MSL 作为库源码编译：不依赖 iOS 17+ 的 layerEffect，也不需要找 bundle 里的 metallib。
-    /// 纹路只当“调色盘”用：只在固定锚点取样颜色，不铺满屏幕。
+    private func encode(_ command: MTLCommandBuffer, pipeline: MTLRenderPipelineState,
+                        color: MTLTexture, uniforms: inout Uniforms,
+                        palette: [SIMD4<Float>]?, step: SIMD4<Float>?, textures: [MTLTexture]) {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        if let palette {
+            palette.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    encoder.setFragmentBytes(base, length: raw.count, index: 1)
+                }
+            }
+        }
+        if let step {
+            var value = step
+            encoder.setFragmentBytes(&value, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+        }
+        for (index, texture) in textures.enumerated() {
+            encoder.setFragmentTexture(texture, index: index)
+        }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
@@ -204,156 +253,138 @@ final class ShaderBackdropRenderer: @unchecked Sendable {
         return { float4(p * 2.0 - 1.0, 0.0, 1.0), float2(p.x, 1.0 - p.y) };
     }
 
-    float lum(float3 color) {
-        return dot(color, float3(0.299, 0.587, 0.114));
-    }
-
-    // 把取到的颜色亮度拉到中等，避免某块色太暗吃掉整个画面。
-    float3 boostTone(float3 c) {
-        float l = max(lum(c), 0.03);
-        c *= clamp(0.58 / l, 0.50, 3.0);
-        return clamp(c, 0.0, 1.0);
-    }
-
-    float hash21(float2 p) {
-        p = fract(p * float2(123.34, 456.21));
-        p += dot(p, p + 45.32);
-        return fract(p.x * p.y);
-    }
-
-    float vnoise(float2 p) {
-        float2 i = floor(p);
-        float2 f = fract(p);
-        f = f * f * (3.0 - 2.0 * f);
-        float a = hash21(i);
-        float b = hash21(i + float2(1.0, 0.0));
-        float c = hash21(i + float2(0.0, 1.0));
-        float d = hash21(i + float2(1.0, 1.0));
-        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-    }
-
-    // 封面只在固定锚点取色，完全不呈现原图结构。
-    float3 paletteTone(texture2d<float> image, float2 anchor) {
+    float3 sampleTone(texture2d<float> image, float2 uv) {
         constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
-        return boostTone(image.sample(sampling, clamp(anchor, float2(0.02), float2(0.98))).rgb);
+        return image.sample(sampling, uv).rgb;
     }
 
-    // 五个取色点，颜色全从这张封面来。
-    constant float2 washAnchor[5] = {
-        float2(0.22, 0.28), float2(0.78, 0.22), float2(0.52, 0.56),
-        float2(0.16, 0.78), float2(0.84, 0.74)
-    };
-    // 每个颜色自己的漂移速度，彼此不同步，颜色就会慢慢换位。
-    constant float2 washSpeed[5] = {
-        float2(0.83, 0.61), float2(0.57, 0.97), float2(0.71, 0.44),
-        float2(0.49, 0.79), float2(0.91, 0.53)
-    };
-    constant float washPhase[5] = { 0.0, 1.27, 2.61, 3.94, 5.18 };
-
-    // 全屏颜色场：每个像素都是五块封面取色的平滑混合，
-    // 权重由缓慢漂移的低频噪声决定——颜色铺满整屏、没有边界、没有光斑。
-    float3 paletteField(texture2d<float> image, float2 uv, constant Uniforms &u, float sharpness) {
-        float t = u.time;
-        float2 aspect = u.size / min(u.size.x, u.size.y);
-        float2 p = (uv - 0.5) * aspect;
-        // 先把坐标扭曲一点，色带才不是圆的、不是块状的。
-        float2 warp = float2(vnoise(p * 1.30 + float2(t * 0.045, -t * 0.038)),
-                             vnoise(p * 1.30 + float2(17.3, 5.1) + float2(-t * 0.052, t * 0.041))) - 0.5;
-        float2 q = p + warp * 0.85;
-        float3 sum = float3(0.0);
-        float total = 0.0;
-        for (uint i = 0; i < 5; ++i) {
-            // 每块颜色自己漂移，所以整屏色块会慢慢错位、交错
-            float2 drift = float2(
-                sin(t * 0.031 * washSpeed[i].x + washPhase[i]),
-                cos(t * 0.027 * washSpeed[i].y + washPhase[i] * 1.3)) * 0.62;
-            float2 offset = float2(washPhase[i] * 1.7, washPhase[i] * 3.1);
-            float n = vnoise(q * 1.15 + drift + offset + float2(t * 0.012, -t * 0.009));
-            float weight = pow(clamp(n, 0.0, 1.0), sharpness) + 0.03;
-            sum += paletteTone(image, washAnchor[i]) * weight;
-            total += weight;
-        }
-        return sum / max(total, 0.001);
-    }
-
-    // 流体：封面色铺满整屏慢慢换位，上亮下暗一点，避免一片死平。
-    float3 fluidComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
-        float t = u.time;
-        float3 field = paletteField(image, uv, u, 1.9);
-        float shade = mix(1.10, 0.80, smoothstep(0.02, 0.98, uv.y));
-        float breathe = 0.96 + 0.05 * sin(t * 0.21) + 0.05 * u.energy;
-        return field * shade * breathe;
-    }
-
-    // 熔岩：同一张颜色场，暗处压成岩体，亮处当发光岩浆。
-    float3 lavaComposition(texture2d<float> image, float2 uv, constant Uniforms &u) {
-        float t = u.time;
-        float3 field = paletteField(image, uv, u, 3.0);
-        float l = lum(field);
-        float molten = smoothstep(0.12, 0.66, l);
-        float3 rock = field * 0.16;
-        rock = mix(rock, float3(0.016, 0.014, 0.020), 0.45);
-        float3 glow = field * (0.50 + 1.20 * molten);
-        float3 color = mix(rock, glow, 0.35 + 0.65 * molten);
-        color += field * pow(molten, 2.0) * 0.32;
-        color *= 0.98 + 0.04 * sin(t * 0.17);
-        return color;
-    }
-
-    // 统一的收尾：饱和度、随外观的明暗、白字可读性上限、底部渐隐和抖动。
-    float3 gradeBackdrop(float3 color, float2 uv, float2 pixel, constant Uniforms &u,
-                         float saturation, float ceilingLight, float ceilingDark,
-                         float bottomLight, float bottomDark) {
-        float luminance = dot(color, float3(0.299, 0.587, 0.114));
-        color = clamp(luminance + (color - luminance) * saturation, 0.0, 1.0);
-        color *= mix(0.96, 0.72, u.darkness);
-        float peak = max(color.r, max(color.g, color.b));
-        float brightness = dot(color, float3(0.299, 0.587, 0.114));
-        float colorAllowance = 0.6 * (1.0 - u.darkness) * (1.0 - u.contrast);
-        float highlight = mix(peak, brightness, colorAllowance);
-        float ceiling = mix(ceilingLight, ceilingDark, u.darkness) - u.contrast * 0.08;
-        color *= min(1.0, ceiling / max(highlight, 0.001));
-        float bottomShade = mix(bottomLight, bottomDark, u.darkness) * smoothstep(0.45, 1.0, uv.y);
-        float edgeShade = smoothstep(0.30, 0.78, length(uv - 0.5)) * (0.10 * u.darkness);
-        color *= 1.0 - bottomShade - edgeShade - u.contrast * 0.08;
-        float noise = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715)))) - 0.5;
-        return clamp(max(color, 0.015) + noise / 255.0, 0.0, 1.0);
-    }
-
+    // ── 流体：veil.music MacShaders.MESH 的等价实现 ──
+    // 采样范围放大到 1.25 倍（(uv-.5)*.8+.5），网格变形只跟时间走，
+    // 最后饱和度 ×2、基线亮度 80%，鼓点线性提亮到 95%。
     fragment float4 fluidFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
                                   texture2d<float> current [[texture(0)]],
                                   texture2d<float> previous [[texture(1)]]) {
-        float3 color;
-        if (u.blend >= 0.999) color = fluidComposition(current, v.uv, u);
-        else if (u.blend <= 0.001) color = fluidComposition(previous, v.uv, u);
-        else color = mix(fluidComposition(previous, v.uv, u),
-                         fluidComposition(current, v.uv, u), u.blend);
-        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.40, 0.86, 0.66, 0.04, 0.14), 1.0);
+        float t = u.time;
+        float2 p = (v.uv - 0.5) * 0.8;
+        // warpMix：acos(sin(pi t / 1.75))  →  平滑阶跃，纯时间驱动
+        float s0 = clamp(sin(3.14159265 * t / 1.75), -1.0, 1.0);
+        float w0 = acos(s0) / 3.14159265;
+        float warpMix = w0 * w0 * (3.0 - 2.0 * w0);
+        p += float2(sin(p.y * 5.0 + t * 0.16), sin(p.x * 3.8 - t * 0.12)) * (0.006 + 0.020 * warpMix);
+        // 缓慢旋转，周期 60 秒（对应 veil periods[0]）
+        float angle = 6.2831853 * fmod(t, 60.0) / 60.0;
+        float sn = sin(angle), cs = cos(angle);
+        float2 r = float2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y);
+        float2 uv = clamp(r + 0.5, 0.0, 1.0);
+        float3 currentTone = sampleTone(current, uv);
+        float3 color = currentTone;
+        if (u.blend < 0.999) color = mix(sampleTone(previous, uv), currentTone, u.blend);
+        float g = dot(color, float3(0.3, 0.59, 0.11));
+        color = min(float3(0.9951), float3(g) + (color - g) * 2.0);
+        color *= 0.80 + 0.15 * clamp(u.pulse, 0.0, 1.0);
+        color = clamp(color, 0.07, 0.97);
+        color *= mix(1.0, 0.88, u.darkness);
+        float dither = fract(52.9829189 * fract(dot(v.position.xy, float2(0.06711056, 0.00583715)))) - 0.5;
+        return float4(clamp(color + dither / 255.0, 0.0, 1.0), 1.0);
     }
 
-    fragment float4 lavaFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
-                                 texture2d<float> current [[texture(0)]],
-                                 texture2d<float> previous [[texture(1)]]) {
-        float3 color;
-        if (u.blend >= 0.999) color = lavaComposition(current, v.uv, u);
-        else if (u.blend <= 0.001) color = lavaComposition(previous, v.uv, u);
-        else color = mix(lavaComposition(previous, v.uv, u), lavaComposition(current, v.uv, u), u.blend);
-        return float4(gradeBackdrop(color, v.uv, v.position.xy, u, 1.45, 0.80, 0.58, 0.10, 0.30), 1.0);
+    // ── 熔岩：veil.music LavaBackdropView 的 FIELD 通道 ──
+    float ellipseMask(float2 p, float2 center, float2 radius) {
+        return (length((p - center) / radius) - 1.0) * min(radius.x, radius.y);
+    }
+
+    float mergeMask(float a, float b, float k) {
+        float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+        return mix(b, a, h) - k * h * (1.0 - h);
+    }
+
+    fragment float4 lavaFieldFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
+                                      constant float4 *palette [[buffer(1)]]) {
+        float aspect = u.size.x / max(u.size.y, 1.0);
+        float t = u.time * 2.4;
+        float2 p = float2(v.uv.x * aspect, 1.0 - v.uv.y);
+        float x0 = p.x;
+        p.x += 0.06 * sin(p.y * 5.0 + t * 0.16) + 0.03 * sin(p.y * 9.0 - t * 0.11);
+        p.y += 0.045 * sin(x0 * 3.8 - t * 0.12);
+        float center = aspect * 0.61;
+        // 鼓点只做线性缩放呼吸（最大 1.25 倍），不位移、不改色，避免全屏爆闪。
+        float s = 1.0 + 0.25 * clamp(u.pulse, 0.0, 1.0);
+        float energy0 = u.bandsLow.x;
+        float mid = u.bandsLow.y;
+        float treble = u.bandsLow.z;
+        float g = ellipseMask(p, float2(center + 0.19 * sin(t * 0.17), 0.07 + 0.15 * sin(t * 0.12)),
+                              float2(0.165 + 0.06 * energy0, 0.49 + 0.025 * energy0) * s);
+        g = mergeMask(g, ellipseMask(p, float2(center + 0.21 * sin(t * 0.13 + 0.8), 0.43 + 0.14 * sin(t * 0.18)),
+                                     float2(0.18 + 0.055 * energy0, 0.30) * s), 0.12);
+        g = mergeMask(g, ellipseMask(p, float2(center - 0.08 + 0.25 * sin(t * 0.11 + 2.0), 0.91 + 0.20 * cos(t * 0.17)),
+                                     float2(0.12 + 0.035 * energy0, 0.15) * s), 0.10);
+        float side = ellipseMask(p, float2(-0.13 + 0.18 * sin(t * 0.12 + 0.7), 0.79 + 0.18 * sin(t * 0.10)),
+                                 float2(0.34, 0.61) * s);
+        side = mergeMask(side, ellipseMask(p, float2(aspect + 0.14 + 0.07 * cos(t * 0.13), 0.24 + 0.12 * cos(t * 0.11)),
+                                           float2(0.27, 0.70) * s), 0.08);
+        float m = ellipseMask(p, float2(aspect * 0.34 + 0.18 * sin(t * 0.10), 1.07 + 0.18 * cos(t * 0.14)),
+                              float2(0.31, 0.45) * s);
+        m = mergeMask(m, ellipseMask(p, float2(aspect * 0.85 + 0.16 * sin(t * 0.11 + 2.0), 0.17 + 0.16 * cos(t * 0.15)),
+                                     float2(0.16, 0.57) * s), 0.08);
+        m = mergeMask(m, ellipseMask(p, float2(aspect * 0.94 + 0.14 * cos(t * 0.09), 1.19 + 0.10 * sin(t * 0.12)),
+                                     float2(0.37, 0.43) * s), 0.10);
+        float gm = 1.0 - smoothstep(-0.012, 0.018, g);
+        float sm = 1.0 - smoothstep(-0.012, 0.018, side);
+        float mm = 1.0 - smoothstep(-0.012, 0.018, m);
+        float3 ink = palette[0].rgb * (0.96 + 0.045 * sin(p.y * 2.0 + p.x) + 0.012 * mid + 0.006 * treble);
+        float3 edgeColor = mix(palette[1].rgb,
+                               mix(palette[3].rgb, palette[4].rgb, smoothstep(0.0, aspect, p.x)), 0.24);
+        float3 color = mix(ink, edgeColor, sm * 0.9);
+        color = mix(color, palette[1].rgb * (0.84 + 0.16 * (1.0 - smoothstep(-0.15, 0.05, g))), gm);
+        color = mix(color, palette[2].rgb * (0.84 + 0.16 * (1.0 - smoothstep(-0.18, 0.05, m))),
+                    mm * (1.0 - gm * 0.65));
+        return float4(color, 1.0);
+    }
+
+    // 9-tap 高斯（与 veil BLUR 同权重），步长按高度归一化。
+    fragment float4 blurFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
+                                 constant float4 &step [[buffer(2)]],
+                                 texture2d<float> image [[texture(0)]]) {
+        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 st = step.xy;
+        float3 color = image.sample(sampling, v.uv).rgb * 0.227027027;
+        color += (image.sample(sampling, v.uv + st).rgb + image.sample(sampling, v.uv - st).rgb) * 0.194594595;
+        color += (image.sample(sampling, v.uv + st * 2.0).rgb + image.sample(sampling, v.uv - st * 2.0).rgb) * 0.121621622;
+        color += (image.sample(sampling, v.uv + st * 3.0).rgb + image.sample(sampling, v.uv - st * 3.0).rgb) * 0.054054054;
+        color += (image.sample(sampling, v.uv + st * 4.0).rgb + image.sample(sampling, v.uv - st * 4.0).rgb) * 0.016216216;
+        return float4(color, 1.0);
+    }
+
+    fragment float4 outputFragment(Vertex v [[stage_in]], constant Uniforms &u [[buffer(0)]],
+                                   texture2d<float> image [[texture(0)]]) {
+        constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
+        float3 color = image.sample(sampling, v.uv).rgb;
+        color *= mix(1.0, 0.88, u.darkness);
+        color *= 1.0 - u.contrast * 0.06;
+        float dither = fract(52.9829189 * fract(dot(v.position.xy, float2(0.06711056, 0.00583715)))) - 0.5;
+        return float4(clamp(color + dither / 255.0, 0.0, 1.0), 1.0);
     }
     """
 }
 
-/// 封面只用来取色，所以模糊得更狠没关系：取到的颜色更稳。
+/// 封面只用来取色和铺底：先缩到 320px，再按 veil 的比例（短边约 6.4%）重模糊。
 enum ShaderBackdropPreparation {
     private static let context = CIContext(options: [
         .cacheIntermediates: false, .workingFormat: CIFormat.RGBAh.rawValue
     ])
 
     static func texture(_ image: CGImage, device: MTLDevice) -> MTLTexture? {
-        guard let softened = ArtworkFlowPreparation.soften(image) else { return nil }
-        let source = CIImage(cgImage: softened)
-        let width = max(1, Int(ceil(source.extent.width)))
-        let height = max(1, Int(ceil(source.extent.height)))
+        let limit = 320.0
+        let source = CIImage(cgImage: image)
+        let scale = min(1.0, limit / Double(max(image.width, image.height)))
+        let width = max(1, Int(Double(image.width) * scale))
+        let height = max(1, Int(Double(image.height) * scale))
+        var scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        // veil: sigma = hypot(w, h) * 0.0454，短边视角大约 6.4%
+        let sigma = 0.064 * Double(min(width, height))
+        scaled = scaled
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: sigma])
+            .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
             width: width, height: height, mipmapped: false)
         descriptor.usage = [.shaderRead]
@@ -363,7 +394,7 @@ enum ShaderBackdropPreparation {
         var pixels = [UInt16](repeating: 0, count: width * height * 4)
         pixels.withUnsafeMutableBytes { bytes in
             guard let address = bytes.baseAddress else { return }
-            context.render(source, toBitmap: address, rowBytes: rowBytes,
+            context.render(scaled, toBitmap: address, rowBytes: rowBytes,
                 bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBAh,
                 colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
             texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
@@ -371,32 +402,89 @@ enum ShaderBackdropPreparation {
         }
         return texture
     }
+
+    /// 取 8×8 个采样点得到 5 块颜色，再按 veil `LavaPalette` 的口径压亮度：
+    /// 最暗色封顶 0.12~0.21，其余 0.24~0.49，保证字后面有暗底。
+    static func palette(_ image: CGImage) -> [SIMD4<Float>] {
+        let side = 8
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let bitmap = CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8,
+                                     bytesPerRow: side * 4, space: space,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return defaultPalette
+        }
+        bitmap.interpolationQuality = .medium
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var colors: [SIMD3<Float>] = []
+        colors.reserveCapacity(side * side)
+        for index in 0..<(side * side) {
+            let offset = index * 4
+            colors.append(SIMD3<Float>(Float(pixels[offset]) / 255, Float(pixels[offset + 1]) / 255,
+                                       Float(pixels[offset + 2]) / 255))
+        }
+        let primary = colors.reduce(SIMD3<Float>(repeating: 0), +) / Float(colors.count)
+        func chroma(_ color: SIMD3<Float>) -> Float {
+            max(color.x, max(color.y, color.z)) - min(color.x, min(color.y, color.z))
+        }
+        func distance(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+            let d = a - b
+            return sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+        }
+        func luma(_ color: SIMD3<Float>) -> Float {
+            color.x * 0.2126 + color.y * 0.7152 + color.z * 0.0722
+        }
+        func extreme(_ pick: (Float, Float) -> Bool) -> SIMD3<Float> {
+            colors.reduce(colors[0]) { pick($1, $0) ? $1 : $0 }
+        }
+        let secondary = extreme { distance(primary, $0) * (chroma($0) + 0.12)
+            > distance(primary, $1) * (chroma($1) + 0.12) }
+        let darkest = colors.reduce(colors[0]) { luma($1) < luma($0) ? $1 : $0 }
+        let third = colors[side * 2 + 1]
+        let fourth = colors[side * 5 + 6]
+        let ordered = [darkest, primary, secondary, third, fourth]
+        return ordered.enumerated().map { index, color in
+            let high = max(color.x, max(color.y, max(color.z, 0.001)))
+            let target = index == 0 ? min(max(high, 0.12), 0.21) : min(max(high, 0.24), 0.49)
+            let scale = target / high
+            return SIMD4<Float>(min(color.x * scale, 1), min(color.y * scale, 1),
+                                min(color.z * scale, 1), 1)
+        }
+    }
+
+    static let defaultPalette: [SIMD4<Float>] = [
+        SIMD4<Float>(0.14, 0.13, 0.16, 1), SIMD4<Float>(0.30, 0.28, 0.34, 1),
+        SIMD4<Float>(0.36, 0.26, 0.30, 1), SIMD4<Float>(0.24, 0.28, 0.34, 1),
+        SIMD4<Float>(0.32, 0.30, 0.26, 1)
+    ]
 }
 
-/// 关掉播放页再打开同一首，直接复用上次的取色纹理。
+/// 关掉播放页再打开同一首，直接复用上次的模糊纹理与调色盘。
 actor ShaderBackdropTextureCache {
     static let shared = ShaderBackdropTextureCache()
-    private var tasks: [String: Task<MTLTexture?, Never>] = [:]
+    private var tasks: [String: Task<(MTLTexture, [SIMD4<Float>])?, Never>] = [:]
     private var order: [String] = []
 
-    func texture(for image: CGImage, key: String?, renderer: ShaderBackdropRenderer) async -> MTLTexture? {
+    func prepare(_ image: CGImage, key: String?, renderer: ShaderBackdropRenderer)
+        async -> (texture: MTLTexture, palette: [SIMD4<Float>])? {
         let key = key.map { "\($0):\(image.width)x\(image.height)" }
         if let key, let task = tasks[key] { return await task.value }
         guard let device = renderer.device else { return nil }
-        let task = Task.detached(priority: .userInitiated) {
-            ShaderBackdropPreparation.texture(image, device: device)
+        let task = Task.detached(priority: .userInitiated) { () -> (MTLTexture, [SIMD4<Float>])? in
+            guard let texture = ShaderBackdropPreparation.texture(image, device: device) else { return nil }
+            return (texture, ShaderBackdropPreparation.palette(image))
         }
         if let key {
             tasks[key] = task
             order.append(key)
             while order.count > 4 { tasks.removeValue(forKey: order.removeFirst()) }
         }
-        let texture = await task.value
-        if texture == nil, let key {
+        let result = await task.value
+        if result == nil, let key {
             tasks.removeValue(forKey: key)
             order.removeAll { $0 == key }
         }
-        return texture
+        return result
     }
 }
 
@@ -409,11 +497,12 @@ final class ShaderBackdropFrameProducer: @unchecked Sendable {
         let current: MTLTexture
         let previous: MTLTexture?
         let uniforms: ShaderBackdropRenderer.Uniforms
+        let palette: [SIMD4<Float>]
 
         func draw() {
             guard let drawable = surface.nextDrawable() else { return }
-            renderer.render(target: drawable.texture, current: current, previous: previous,
-                            uniforms: uniforms, style: style, drawable: drawable)
+            renderer.render(style: style, drawable: drawable, current: current, previous: previous,
+                            uniforms: uniforms, palette: palette)
         }
     }
 
@@ -474,13 +563,11 @@ final class ShaderBackdropNativeView: PlatformView {
     private var current: MTLTexture?
     private var previous: MTLTexture?
     private var transitionStart: CFTimeInterval?
+    private var paletteFrom = ShaderBackdropPreparation.defaultPalette
+    private var paletteTo = ShaderBackdropPreparation.defaultPalette
     private var dark: Float = 0
     private var targetDark: Float = 0
     private var increasedContrast = false
-    private var tintA = SIMD3<Float>(0.16, 0.16, 0.20)
-    private var tintB = SIMD3<Float>(0.09, 0.09, 0.12)
-    private var targetTintA = SIMD3<Float>(0.16, 0.16, 0.20)
-    private var targetTintB = SIMD3<Float>(0.09, 0.09, 0.12)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -556,13 +643,7 @@ final class ShaderBackdropNativeView: PlatformView {
         self.reducedMotion = reduceMotion
         self.increasedContrast = increasedContrast
         targetDark = dark ? 1 : 0
-        targetTintA = srgbComponents(colors.primary)
-        targetTintB = srgbComponents(colors.secondary)
-        if reduceMotion || window == nil {
-            self.dark = targetDark
-            tintA = targetTintA
-            tintB = targetTintB
-        }
+        if reduceMotion || window == nil { self.dark = targetDark }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         fallback.colors = [PlatformColor(colors.primary).cgColor, PlatformColor(colors.secondary).cgColor]
@@ -587,13 +668,28 @@ final class ShaderBackdropNativeView: PlatformView {
         preparation?.cancel()
         guard let renderer else { return }
         preparation = Task { [weak self] in
-            let texture = await ShaderBackdropTextureCache.shared.texture(for: image, key: key, renderer: renderer)
-            guard !Task.isCancelled, let self, self.artworkID == id, let texture else { return }
+            guard let result = await ShaderBackdropTextureCache.shared.prepare(image, key: key, renderer: renderer)
+            guard !Task.isCancelled, let self, self.artworkID == id else { return }
+            self.paletteFrom = self.currentPalette()
+            self.paletteTo = result.palette
             self.previous = self.reducedMotion ? nil : self.current
-            self.current = texture
+            self.current = result.texture
             self.transitionStart = self.previous == nil ? nil : CACurrentMediaTime()
             self.updateLink()
             self.drawFrame()
+        }
+    }
+
+    /// 换封面时调色盘也一起淡入（veil 的 `LavaPaletteTransition` 口径）。
+    private func currentPalette() -> [SIMD4<Float>] {
+        guard let transitionStart else { return paletteTo }
+        let raw = min(1, max(0, (CACurrentMediaTime() - transitionStart) / 0.6))
+        let eased = raw * raw * (3 - 2 * raw)
+        guard eased < 0.999 else { return paletteTo }
+        return zip(paletteFrom, paletteTo).map { from, to in
+            SIMD4<Float>(from.x + (to.x - from.x) * Float(eased),
+                         from.y + (to.y - from.y) * Float(eased),
+                         from.z + (to.z - from.z) * Float(eased), 1)
         }
     }
 
@@ -614,6 +710,7 @@ final class ShaderBackdropNativeView: PlatformView {
         if surface?.frame != bounds { surface?.frame = bounds }
         CATransaction.commit()
         guard let surface, bounds.width > 0, bounds.height > 0 else { return }
+        // 模糊 / 低分辨率场都不需要高分辨率绘制表面，留点余量给文字对齐就行。
         let limit: CGFloat = ProcessInfo.processInfo.isLowPowerModeEnabled ? 640 : 960
         let fit = min(1, limit / max(bounds.width, bounds.height))
         let size = CGSize(width: max(1, (bounds.width * fit).rounded()),
@@ -623,7 +720,7 @@ final class ShaderBackdropNativeView: PlatformView {
         drawFrame()
     }
 
-    /// 只要还在播放就持续走：不再用“谱子静止”去关掉渲染循环。
+    /// 只要还在播放就持续走：不用“谱子静止”去关渲染循环。
     private func updateLink() {
         #if os(iOS)
         guard UIApplication.shared.applicationState != .background else {
@@ -652,19 +749,15 @@ final class ShaderBackdropNativeView: PlatformView {
     fileprivate func step(_ display: CADisplayLink) {
         let now = CACurrentMediaTime()
         guard let lastTime else { self.lastTime = now; return }
-        // 不再做 30Hz 闸门：每帧都推进时间，画面不会一跳一跳。
         let delta = min(max(now - lastTime, 0), 0.1)
         self.lastTime = now
         dark += (targetDark - dark) * Float(1 - exp(-delta / 0.25))
-        tintA += (targetTintA - tintA) * Float(1 - exp(-delta / 0.35))
-        tintB += (targetTintB - tintB) * Float(1 - exp(-delta / 0.35))
         let spectrum = AudioSpectrum.shared
         let live = running && spectrum.tapState == .tapped && spectrum.isLive
         let onsets = spectrum.takeOnsets()
         for i in 0..<FluidBackgroundMotion.bandCount {
             bandScratch[i] = live ? Double(spectrum.backgroundLevel(at: i)) : 0
         }
-        // 时间轴只看真实时间；频谱只调幅度。
         motion.advance(delta: delta, levels: bandScratch, bassOnset: live ? Double(onsets.bass) : 0,
                        melodyOnset: live ? Double(onsets.melody) : 0, flowing: running)
         drawFrame()
@@ -683,7 +776,6 @@ final class ShaderBackdropNativeView: PlatformView {
             size: SIMD2<Float>(Float(bounds.width), Float(bounds.height)),
             time: Float(motion.time), darkness: dark, contrast: increasedContrast ? 1 : 0,
             blend: eased, energy: Float(motion.energy), pulse: Float(motion.pulse),
-            tintA: SIMD4<Float>(tintA, 1), tintB: SIMD4<Float>(tintB, 1),
             bands: motion.bands.map { Float($0) }, melodyPulse: Float(motion.melodyPulse),
             melody: Float(motion.melody), detail: Float(motion.detail))
         let priorTexture = previous
@@ -694,7 +786,7 @@ final class ShaderBackdropNativeView: PlatformView {
             CATransaction.commit()
         }
         let frame = ShaderBackdropFrameProducer.Frame(surface: surface, renderer: renderer, style: style,
-            current: current, previous: priorTexture, uniforms: uniforms)
+            current: current, previous: priorTexture, uniforms: uniforms, palette: currentPalette())
         needsFrame = !producer.submit { frame.draw() }
         if needsFrame { updateLink() }
         if blend >= 1 { self.previous = nil; transitionStart = nil }
