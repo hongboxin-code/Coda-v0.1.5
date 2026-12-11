@@ -1,0 +1,97 @@
+# 只要一个可安装的测试包：构建未签名 IPA 并挂到 prerelease，手机用
+# AltStore / Sideloadly 自签后即可安装。不跑 macOS 构建，也不发正式版。
+name: Build unsigned IPA
+
+on:
+  push:
+    branches:
+      - feature/backdrop-styles
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  ipa:
+    name: Unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Prepare
+        run: |
+          set -euo pipefail
+          chmod +x Scripts/*.sh || true
+          mkdir -p dist
+          git rev-list --count HEAD > build-number.txt
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "TAG=ipa-$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "build $(cat build-number.txt) from $SHORT_SHA"
+
+      - name: Configure iOS (default, CarPlay off)
+        run: bash Scripts/configure-ios.sh 2>&1 | tee dist/configure-ios.log
+
+      - name: Build and package unsigned IPA
+        run: |
+          set -euo pipefail
+          export BUILD_NUMBER="$(cat build-number.txt)"
+          export OUTPUT_IPA="dist/Coda-${SHORT_SHA}-unsigned.ipa"
+          bash Scripts/build-ipa.sh Release 2>&1 | tee dist/build-ipa.log
+          ls -lh dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-unsigned-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: Publish prerelease with the IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IPA="dist/Coda-${SHORT_SHA}-unsigned.ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag || true
+          fi
+          gh release create "$TAG" "$IPA" \
+            --target "$GITHUB_SHA" \
+            --title "Coda 0.1.5 测试包 ${SHORT_SHA}（未签名 IPA）" \
+            --prerelease \
+            --notes "未签名 IPA，需用 AltStore / Sideloadly 自签后安装。内含播放页背景三档：流体 / 流光 / 熔岩（设置 ▸ 播放页背景）。"
+          echo "PRERELEASE_URL=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_ENV"
+
+      - name: Dump failure log to issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          {
+            echo "Branch: \`${GITHUB_REF_NAME}\` / commit ${GITHUB_SHA}"
+            echo
+            for f in dist/*.log; do
+              [ -f "$f" ] || continue
+              echo "=== $f ==="
+              tail -c 20000 "$f"
+              echo
+            done
+          } > /tmp/fail.log 2>&1 || true
+          [ -s /tmp/fail.log ] || echo "no build log captured" > /tmp/fail.log
+          gh issue create --title "IPA 打包失败 ${SHORT_SHA:-unknown}（run ${GITHUB_RUN_ID}）" --body-file /tmp/fail.log || true
