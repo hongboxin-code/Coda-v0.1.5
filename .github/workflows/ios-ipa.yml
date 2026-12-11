@@ -1,11 +1,7 @@
-# 只要一个可安装的测试包：构建未签名 IPA 并挂到 prerelease，手机用
-# AltStore / Sideloadly 自签后即可安装。不跑 macOS 构建，也不发正式版。
 name: Build unsigned IPA
 
+# 暂时的测试包流程：现在只在手动触发时构建，避免每次 push 都冒出一个测试版。
 on:
-  push:
-    branches:
-      - feature/backdrop-styles
   workflow_dispatch:
 
 concurrency:
@@ -74,8 +70,7 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Coda 0.1.5 测试包 ${SHORT_SHA}（未签名 IPA）" \
             --prerelease \
-            --notes "未签名 IPA，需用 AltStore / Sideloadly 自签后安装。内含播放页背景三档：流体 / 流光 / 熔岩（设置 ▸ 播放页背景）。"
-          echo "PRERELEASE_URL=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_ENV"
+            --notes "未签名 IPA，需用 AltStore / Sideloadly 自签后安装。"
 
       - name: Dump failure log to issue
         if: failure()
@@ -84,7 +79,7 @@ jobs:
         run: |
           set -uo pipefail
           {
-            echo "Branch: \`${GITHUB_REF_NAME}\` / commit ${GITHUB_SHA}"
+            echo "Branch: `{GITHUB_REF_NAME}` / commit ${GITHUB_SHA}"
             echo
             for f in dist/*.log; do
               [ -f "$f" ] || continue

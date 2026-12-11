@@ -1,0 +1,31 @@
+# 一次性清理：删掉所有 ipa-* 测试版（release + tag）。
+# 跑完就把触发方式改成手动，不会再自动执行。
+name: Purge test releases
+
+on:
+  push:
+    paths:
+      - '.github/workflows/purge-test-releases.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete ipa-* test releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,isPrerelease \
+            --jq '.[] | select(.isPrerelease and (.tagName | startswith("ipa-"))) | .tagName' > /tmp/tags.txt
+          echo "found:"; cat /tmp/tags.txt
+          while read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "deleting $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" >/dev/null 2>&1 || true
+          done < /tmp/tags.txt
